@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { SlidesContent, themeById } from '@/lib/types';
+import { SlidesContent, sectionNumberFor, themeById } from '@/lib/types';
 import { SlideView } from './slide-view';
 
 export function PresentMode({
@@ -57,7 +57,7 @@ export function PresentMode({
             transition={{ duration: 0.25, ease: 'easeOut' }}
             className="aspect-video max-h-full w-auto max-w-[min(96vw,1280px)] overflow-hidden rounded-xl shadow-2xl"
           >
-            <SlideView slide={slides[index]} theme={theme} />
+            <SlideView slide={slides[index]} theme={theme} sectionNo={sectionNumberFor(slides, index)} />
           </motion.div>
         </AnimatePresence>
 

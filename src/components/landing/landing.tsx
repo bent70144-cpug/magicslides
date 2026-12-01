@@ -1,6 +1,6 @@
 'use client';
 
-import { ArrowRight, Check, Download, FileDown, FileType, FileText, Pencil, Presentation, Sparkles, Table2, Languages, Save, MonitorPlay, Palette } from 'lucide-react';
+import { ArrowRight, BarChart3, Check, Download, FileDown, FileType, FileText, ImagePlus, Pencil, Presentation, Sparkles, Table2, Languages, Save, MonitorPlay, Palette } from 'lucide-react';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -13,8 +13,8 @@ const FORMATS = [
   {
     type: 'slides' as const,
     title: 'Slides',
-    desc: 'Full presentation decks with opening, content and closing slides, speaker notes and five designer themes.',
-    points: ['Editable titles & bullets', 'Speaker notes per slide', 'Present mode with keyboard nav', 'Export to PowerPoint (.pptx)'],
+    desc: 'Full presentation decks — title and section slides, bullets, charts, diagrams, big-number stats, quotes, AI-generated images and speaker notes across seven designer themes.',
+    points: ['Charts: bar, line, pie, donut, radar', 'Diagrams: flow, timeline, pyramid, funnel, cycle', 'AI-generated images & stat callouts', 'Export to PowerPoint (.pptx)'],
   },
   {
     type: 'doc' as const,
@@ -37,10 +37,12 @@ const FORMATS = [
 ];
 
 const FEATURES = [
-  { icon: Pencil, title: 'Fully editable', desc: 'Every generated word lives in an editor. Change titles, swap bullets, fix numbers — then download.' },
+  { icon: Pencil, title: 'Fully editable', desc: 'Every generated word lives in an editor. Change titles, swap bullets, edit chart data — then download.' },
   { icon: Download, title: 'Native file exports', desc: 'Real PPTX, DOCX, XLSX and PDF files — open them straight into PowerPoint, Word, Excel or any reader.' },
-  { icon: Palette, title: 'Deck themes', desc: 'Five handcrafted slide themes from Carbon to Sandstone, applied to previews and exports alike.' },
+  { icon: BarChart3, title: 'Data visuals', desc: 'Decks come alive with native charts, six diagram types, big-number stat rows, pull quotes and AI-generated images.' },
+  { icon: ImagePlus, title: 'AI images', desc: 'Image slides get a generated picture from your prompt — regenerate or restyle any of them with one click.' },
   { icon: MonitorPlay, title: 'Present mode', desc: 'Rehearse right in the browser — fullscreen presenting with arrow-key navigation.' },
+  { icon: Palette, title: 'Seven deck themes', desc: 'From Carbon to Sandstone, applied to previews, present mode and the exported files alike.' },
   { icon: Languages, title: '8+ languages', desc: 'Write your prompt in the language you need the document in. The output follows.' },
   { icon: Save, title: 'Autosave library', desc: 'Documents land in your library and stay in sync while you edit.' },
 ];

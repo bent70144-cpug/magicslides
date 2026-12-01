@@ -1,5 +1,6 @@
 import {
-  Block, BlockKind, GenParams, Outline, PdfContent, SheetContent, SlidesContent, Slide, DocContent,
+  Block, BlockKind, ChartPoint, ChartSpec, DiagramSpec, DocContent, GenParams, Outline, PdfContent, SheetContent,
+  SlidesContent, Slide, SlideLayout, StatItem, isChartKind, isDiagramKind, isSlideLayout,
 } from './types';
 
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
@@ -44,9 +45,11 @@ export function buildOutlinePrompt(p: GenParams): string {
     return `${ctx}
 
 TASK: Design the outline of a presentation.
+For every slide pick a "layout" that makes the deck visually varied and engaging:
+title (only the first slide) | section (chapter divider) | bullets | two-column | stats (big highlight numbers) | chart (data visualization) | diagram (flow/timeline/pyramid/funnel/cycle) | image-right (text + generated image) | quote (pull quote) | closing (only the last slide).
 Return JSON exactly in this shape:
-{"kind":"slides","title":"deck title","subtitle":"one-line deck subtitle","slides":[{"title":"slide title","summary":"what this slide covers, 1 sentence"}]}
-Rules: the first slide must be an opening/title slide, the last one a closing/thank-you slide. No more, no fewer than ${p.length} slides. JSON only.`;
+{"kind":"slides","title":"deck title","subtitle":"one-line deck subtitle","slides":[{"title":"slide title","summary":"what this slide covers, 1 sentence","layout":"bullets"}]}
+Rules: first slide layout "title", last slide layout "closing". Vary the middle layouts: include at least one "chart", one "diagram", one "stats", one "image-right" and one "quote" (scale down for very small decks), and sprinkle "section" dividers every 4-5 slides in longer decks. No more, no fewer than ${p.length} slides. JSON only.`;
   }
 
   if (p.type === 'sheet') {
@@ -81,13 +84,23 @@ export function buildContentPrompt(p: GenParams, outline: Outline): string {
   if (p.type === 'slides') {
     return `${ctx}
 
-APPROVED OUTLINE (follow it exactly):
+APPROVED OUTLINE (follow its slide titles and layouts exactly):
 ${JSON.stringify(outline)}
 
-TASK: Write the full deck. Every bullet must be a concise, concrete sentence (max 14 words). Include 3-5 bullets for content slides and 2-4 sentence speaker notes.
+TASK: Write the full deck as a visual, presentation-grade slide sequence. Every slide object uses a "layout" and ONLY the fields that layout needs:
+- "title": {"layout":"title","title":"...","subtitle":"...","notes":"..."}
+- "section": {"layout":"section","title":"...","subtitle":"optional chapter hint","notes":"..."}
+- "bullets": {"layout":"bullets","title":"...","bullets":["3-5 concise bullets, max 14 words each"],"notes":"..."}
+- "two-column": {"layout":"two-column","title":"...","bullets":[3-4 left column items],"bullets2":[3-4 right column items],"notes":"..."}
+- "stats": {"layout":"stats","title":"...","stats":[{"value":"42%","label":"what it measures","sub":"optional context"}],"notes":"..."} — exactly 3 or 4 stats with plausible, concrete values (units allowed in value).
+- "chart": {"layout":"chart","title":"...","chart":{"kind":"bar|line|area|pie|donut|radar","caption":"optional chart caption","unit":"optional unit like $ or %","data":[{"label":"Q1 2025","value":120}]},"notes":"..."} — 4 to 8 data points with realistic labels and numbers. Pick the kind that fits the story: bar for comparisons, line/area for trends over time, pie/donut for shares of a whole, radar for multi-dimension comparisons.
+- "diagram": {"layout":"diagram","title":"...","diagram":{"kind":"flow|steps|timeline|pyramid|funnel|cycle","nodes":["short labels, 2-6 words each"]},"notes":"..."} — exactly 3 to 6 nodes. Use flow for processes, steps for numbered how-to, timeline for history/roadmap, pyramid for hierarchy/levels, funnel for conversion stages, cycle for loops/feedback.
+- "image-right" / "image-left": {"layout":"...","title":"...","bullets":["2-4 short bullets"],"imagePrompt":"a concrete, camera-ready scene or flat illustration idea for this slide, max 20 words, no text inside the image","notes":"..."}
+- "quote": {"layout":"quote","title":"...","quote":{"text":"a memorable one-sentence insight","author":"optional attribution"},"notes":"..."} — use a real, widely known quote ONLY if you are certain of it; otherwise write an original insight and attribute it to the presenting team (e.g. "The product team"). Never attribute invented quotes to real people.
+- "closing": {"layout":"closing","title":"...","subtitle":"...","notes":"..."}
 Return JSON exactly in this shape:
-{"slides":[{"kind":"title|content|closing","title":"...","subtitle":"...","bullets":["..."],"notes":"..."}]}
-Rules: first slide kind "title" (no bullets), last slide kind "closing" (no bullets), middle slides kind "content" with bullets and notes. Keep the same number of slides and the same titles as the outline. JSON only.`;
+{"slides":[{"layout":"...","title":"...","subtitle":"...","bullets":["..."],"bullets2":["..."],"stats":[{"value":"...","label":"...","sub":"..."}],"chart":{"kind":"...","caption":"...","unit":"...","data":[{"label":"...","value":0}]},"diagram":{"kind":"...","nodes":["..."]},"quote":{"text":"...","author":"..."},"imagePrompt":"...","notes":"..."}]
+Rules: keep the same number of slides and the same titles as the outline; every content slide gets 2-4 sentence speaker notes; never invent precise statistics — use clearly plausible, round indicative numbers. JSON only.`;
   }
 
   if (p.type === 'sheet') {
@@ -144,9 +157,16 @@ export function normalizeOutline(p: GenParams, data: unknown): Outline {
 
   if (p.type === 'slides') {
     const slides = Array.isArray(d.slides)
-      ? d.slides.map((s: Record<string, unknown>) => ({ title: asString(s.title), summary: asString(s.summary) }))
+      ? d.slides.map((s: Record<string, unknown>) => ({
+        title: asString(s.title),
+        summary: asString(s.summary),
+        layout: coerceOutlineLayout(s.layout),
+      }))
       : [];
-    if (slides.length === 0) slides.push({ title: asString(d.title) || p.prompt, summary: '' });
+    if (slides.length === 0) slides.push({ title: asString(d.title) || p.prompt, summary: '', layout: 'bullets' as SlideLayout });
+    // first is always the title slide, last always closing
+    slides[0].layout = 'title';
+    if (slides.length > 1) slides[slides.length - 1].layout = 'closing';
     return {
       kind: 'slides',
       title: asString(d.title) || p.prompt.slice(0, 60),
@@ -218,28 +238,120 @@ export function normalizeSlidesContent(data: unknown, fallbackTitle: string): Sl
   const raw = Array.isArray(d.slides) ? d.slides : [];
   const slides: SlidesContent['slides'] = raw.map((s: Record<string, unknown>) => {
     const kindRaw = asString(s.kind ?? s.type).toLowerCase();
-    const kind: Slide['kind'] = kindRaw === 'title' || kindRaw === 'closing' ? kindRaw : 'content';
-    return {
-      kind,
+    const legacyKind: Slide['kind'] | undefined =
+      kindRaw === 'title' || kindRaw === 'closing' ? kindRaw : kindRaw === 'content' ? 'content' : undefined;
+
+    let layout = isSlideLayout(s.layout) ? s.layout : undefined;
+    // normalize "image" shorthand
+    if (layout === ('image' as SlideLayout)) layout = 'image-right';
+    if (!layout && legacyKind) layout = legacyKind === 'content' ? 'bullets' : legacyKind;
+
+    const imagePrompt = asString(s.imagePrompt ?? (s.image as Record<string, unknown> | undefined)?.prompt);
+    const imageRaw = s.image as Record<string, unknown> | undefined;
+    const image: Slide['image'] = imageRaw
+      ? { prompt: asString(imageRaw.prompt) || imagePrompt, dataUrl: asString(imageRaw.dataUrl) || undefined }
+      : imagePrompt ? { prompt: imagePrompt } : undefined;
+
+    const slide: Slide = {
+      layout: layout ?? 'bullets',
       title: asString(s.title, 'Untitled slide'),
       subtitle: asString(s.subtitle) || undefined,
       bullets: asStringArray(s.bullets).slice(0, 8),
+      bullets2: asStringArray(s.bullets2).slice(0, 8),
       notes: asString(s.notes) || undefined,
+      image: image && image.prompt ? image : undefined,
     };
+    if (slide.bullets && slide.bullets.length === 0) delete slide.bullets;
+    if (slide.bullets2 && slide.bullets2.length === 0) delete slide.bullets2;
+
+    const chart = normalizeChart(s.chart);
+    if (chart) slide.chart = chart;
+    const diagram = normalizeDiagram(s.diagram);
+    if (diagram) slide.diagram = diagram;
+    const stats = normalizeStats(s.stats);
+    if (stats) slide.stats = stats;
+    const quote = normalizeQuote(s.quote);
+    if (quote) slide.quote = quote;
+
+    return slide;
   }).slice(0, 40);
 
   if (slides.length === 0) {
-    slides.push({ kind: 'title', title: fallbackTitle, subtitle: '' });
+    slides.push({ layout: 'title', title: fallbackTitle, subtitle: '' });
   }
   // Guarantee first is title, last is closing
-  slides[0].kind = 'title';
-  const last = slides[slides.length - 1];
-  if (slides.length > 1) last.kind = 'closing';
+  slides[0] = { ...slides[0], layout: 'title' };
+  if (slides.length > 1) {
+    const last = slides.length - 1;
+    slides[last] = { ...slides[last], layout: 'closing' };
+  }
 
   return {
     theme: 'carbon',
     slides,
   };
+}
+
+function coerceOutlineLayout(v: unknown): SlideLayout | undefined {
+  const raw = asString(v).toLowerCase().replace(/[\s_-]/g, '');
+  if (raw === 'image' || raw === 'imageleft' || raw === 'textimage') return 'image-left';
+  if (raw === 'imageright' || raw === 'imagestext') return 'image-right';
+  if (raw === 'twocolumn' || raw === 'columns' || raw === 'compare') return 'two-column';
+  return isSlideLayout(raw) ? raw : undefined;
+}
+
+function normalizeChart(v: unknown): ChartSpec | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const r = v as Record<string, unknown>;
+  const kind = isChartKind(r.kind) ? r.kind : 'bar';
+  const raw = Array.isArray(r.data) ? r.data : [];
+  const data: ChartPoint[] = raw
+    .map((p: Record<string, unknown>) => ({
+      label: asString(p.label ?? p.name ?? p.x),
+      value: Math.round((Number(p.value ?? p.y) + Number.EPSILON) * 100) / 100,
+    }))
+    .filter(p => p.label.length > 0 && Number.isFinite(p.value))
+    .slice(0, 12);
+  if (data.length < 2) return undefined;
+  const spec: ChartSpec = { kind, data };
+  const caption = asString(r.caption);
+  if (caption) spec.caption = caption;
+  const unit = asString(r.unit);
+  if (unit) spec.unit = unit;
+  return spec;
+}
+
+function normalizeDiagram(v: unknown): DiagramSpec | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const r = v as Record<string, unknown>;
+  const kind = isDiagramKind(r.kind) ? r.kind : 'flow';
+  const nodes = asStringArray(r.nodes ?? r.steps ?? r.items)
+    .map(n => n.replace(/^\d+[.):]\s*/, '').trim())
+    .filter(Boolean)
+    .slice(0, 8);
+  if (nodes.length < 2) return undefined;
+  return { kind, nodes };
+}
+
+function normalizeStats(v: unknown): StatItem[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const stats = v
+    .map((it: Record<string, unknown>) => ({
+      value: asString(it.value ?? it.number),
+      label: asString(it.label ?? it.name),
+      sub: asString(it.sub ?? it.detail ?? it.description) || undefined,
+    }))
+    .filter(it => it.value.length > 0 && it.label.length > 0)
+    .slice(0, 6);
+  return stats.length >= 2 ? stats : undefined;
+}
+
+function normalizeQuote(v: unknown): { text: string; author?: string } | undefined {
+  if (!v || typeof v !== 'object') return undefined;
+  const r = v as Record<string, unknown>;
+  const text = asString(r.text ?? r.quote);
+  if (!text) return undefined;
+  return { text, author: asString(r.author ?? r.attribution) || undefined };
 }
 
 export function normalizeSheetContent(data: unknown, outlineHeaders: string[], rowCount: number): SheetContent {

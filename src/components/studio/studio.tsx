@@ -12,7 +12,7 @@ import { Badge } from '@/components/ui/badge';
 import { Skeleton } from '@/components/ui/skeleton';
 import { toast } from 'sonner';
 import { api } from '@/lib/client';
-import { GenParams, Outline, SectionsOutline, SheetOutline, SlidesOutline, StoredDoc, TYPE_META } from '@/lib/types';
+import { GenParams, LAYOUT_META, Outline, SectionsOutline, SheetOutline, SlidesOutline, StoredDoc, TYPE_META, isSlideLayout } from '@/lib/types';
 import { useApp } from '@/store/app-store';
 import { TypeIcon } from '@/components/shared/brand';
 
@@ -330,6 +330,14 @@ function SlidesOutlineFields({
                 className="h-8 flex-1 border-0 bg-transparent px-1 text-sm font-medium shadow-none focus-visible:ring-1"
                 aria-label={`Slide ${i + 1} title`}
               />
+              {isSlideLayout(s.layout) && s.layout !== 'bullets' && (
+                <span
+                  className="shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
+                  title={LAYOUT_META[s.layout].hint}
+                >
+                  {LAYOUT_META[s.layout].label}
+                </span>
+              )}
               <div className="flex items-center gap-0.5 opacity-60 transition-opacity group-hover:opacity-100">
                 <Button variant="ghost" size="icon" className="size-7" onClick={() => move(i, -1)} aria-label="Move up" disabled={i === 0}>
                   <ChevronUp className="size-3.5" />
