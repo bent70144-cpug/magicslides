@@ -1,0 +1,24 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// A generated document of one of four types: slides | doc | sheet | pdf
+model Document {
+  id        String   @id @default(uuid())
+  type      String // slides | doc | sheet | pdf
+  title     String
+  prompt    String
+  audience  String   @default("General")
+  tone      String   @default("Professional")
+  language  String   @default("English")
+  content   String // JSON string with the full structured content
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([type, updatedAt])
+}
