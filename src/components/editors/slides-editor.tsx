@@ -1,8 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import {
-  ArrowDown, ArrowUp, BarChart3, Columns2, Flag, Heading1, Image as ImageIcon, ImagePlus,
+import { ArrowDown, ArrowUp, BarChart3, Copy, Columns2, Flag, Heading1, Image as ImageIcon, ImagePlus,
   List, Loader2, MonitorPlay, PanelTop, Plus, Quote as QuoteIcon, StickyNote, Trash2, TrendingUp,
   Type, Wand2, Workflow,
 } from 'lucide-react';
@@ -24,7 +23,7 @@ import {
   SLIDE_THEMES, SLIDE_LAYOUTS, SlidesContent, Slide, SlideLayout, StatItem, StoredDoc,
   sectionNumberFor, slideLayout, themeById,
 } from '@/lib/types';
-import { SlideView } from './slide-view';
+import { SlideFrame } from './slide-frame';
 import { PresentMode } from './present-mode';
 import { AutoTextarea } from './auto-textarea';
 import { api } from '@/lib/client';
@@ -134,6 +133,15 @@ export function SlidesEditor({ doc }: { doc: StoredDoc }) {
     setActive(j);
   };
 
+  const duplicateSlide = (i: number) => {
+    const next = [...slides];
+    const copy: Slide = { ...slides[i], layout: slides[i].layout ?? 'bullets' };
+    // fresh copies keep image prompts but reuse the same generated data-url
+    next.splice(i + 1, 0, copy);
+    setSlides(next);
+    setActive(i + 1);
+  };
+
   const generateImage = async (i: number) => {
     const s = slides[i];
     const prompt = (s.image?.prompt || '').trim();
@@ -227,9 +235,7 @@ export function SlidesEditor({ doc }: { doc: StoredDoc }) {
                 aria-label={`Slide ${i + 1}: ${s.title}`}
                 aria-current={i === active}
               >
-                <div className="absolute inset-0 scale-[1.02]">
-                  <SlideView slide={s} theme={theme} />
-                </div>
+                <SlideFrame slide={s} theme={theme} rounded="rounded-none" />
                 <span className="absolute bottom-1 left-1 rounded bg-black/55 px-1 font-mono text-[10px] text-white">
                   {i + 1}
                 </span>
@@ -247,6 +253,9 @@ export function SlidesEditor({ doc }: { doc: StoredDoc }) {
                 </Button>
                 <Button variant="ghost" size="icon" className="size-6" onClick={() => moveSlide(i, 1)} disabled={i === slides.length - 1} aria-label="Move slide down">
                   <ArrowDown className="size-3" />
+                </Button>
+                <Button variant="ghost" size="icon" className="size-6" onClick={() => duplicateSlide(i)} aria-label="Duplicate slide">
+                  <Copy className="size-3" />
                 </Button>
                 <Button variant="ghost" size="icon" className="size-6 text-destructive" onClick={() => removeSlide(i)} disabled={slides.length <= 1} aria-label="Delete slide">
                   <Trash2 className="size-3" />
@@ -290,7 +299,7 @@ export function SlidesEditor({ doc }: { doc: StoredDoc }) {
 
           {/* Slide canvas — live preview */}
           <div className={cn('relative aspect-video w-full overflow-hidden rounded-xl shadow-lg', focusRing)}>
-            <SlideView slide={current} theme={theme} sectionNo={sectionNumberFor(slides, active)} />
+            <SlideFrame slide={current} theme={theme} sectionNo={sectionNumberFor(slides, active)} rounded="rounded-none" />
           </div>
 
           {/* Mobile slide nav */}
@@ -305,6 +314,9 @@ export function SlidesEditor({ doc }: { doc: StoredDoc }) {
               </Button>
               <Button variant="outline" size="sm" onClick={() => addSlide('bullets')}>
                 <Plus className="size-4" /> Slide
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => duplicateSlide(active)}>
+                <Copy className="size-4" />
               </Button>
               <Button variant="outline" size="sm" className="text-destructive" onClick={() => removeSlide(active)} disabled={slides.length <= 1}>
                 <Trash2 className="size-4" />

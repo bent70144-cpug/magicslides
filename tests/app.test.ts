@@ -1,0 +1,434 @@
+// Round-trip + unit tests for the document skills, harness, formula engine,
+// validators and exporters. Run with: bun test tests/app.test.ts
+
+import { describe, expect, test } from 'bun:test';
+
+// formula engine
+import {
+  colLetters, cellLabel, parseRef, evalFormula, evalCell, computeWorkbook,
+  FormulaContext, ERRORS,
+} from '../src/lib/formula';
+import { migrateSheetContent } from '../src/lib/types';
+import { validateContent } from '../src/lib/validate';
+import { parseInline } from '../src/lib/richtext';
+import { classifyInstruction } from '../src/lib/harness/intent';
+import { registrySummary, SKILLS } from '../src/lib/skills/registry';
+
+// exporters (for round-trips)
+import { buildPptx } from '../src/lib/exports/pptx';
+import { buildDocx } from '../src/lib/exports/docx';
+import { buildXlsx } from '../src/lib/exports/xlsx';
+import { buildPdf } from '../src/lib/exports/pdf';
+
+// importers
+import { PPTX_SKILL } from '../src/lib/skills/pptx-skill';
+import { DOCX_SKILL } from '../src/lib/skills/docx-skill';
+import { XLSX_SKILL } from '../src/lib/skills/xlsx-skill';
+import { PDF_SKILL } from '../src/lib/skills/pdf-skill';
+
+// ------------------------------------------------------------------
+// helpers
+// ------------------------------------------------------------------
+
+const ctxWith = (map: Record<string, string | number>): FormulaContext => ({
+  cell: (_sheet, row, col) => map[`${cellLabel(row, col)}`],
+  sheetNames: () => ['Sheet1'],
+});
+
+// ------------------------------------------------------------------
+// Formula engine
+// ------------------------------------------------------------------
+
+describe('formula: basics', () => {
+  test('arithmetic and precedence', () => {
+    expect(evalFormula('1+2*3', ctxWith({}))).toBe(7);
+    expect(evalFormula('(1+2)*3', ctxWith({}))).toBe(9);
+    expect(evalFormula('2^3^2', ctxWith({}))).toBe(512); // right associative
+    expect(evalFormula('-2+5', ctxWith({}))).toBe(3);
+    expect(evalFormula('10%', ctxWith({}))).toBe(0.1);
+    expect(evalFormula('50*10%', ctxWith({}))).toBe(5);
+  });
+
+  test('comparisons and concat', () => {
+    expect(evalFormula('1=1', ctxWith({}))).toBe(true);
+    expect(evalFormula('"a"="A"', ctxWith({}))).toBe(true);
+    expect(evalFormula('2<>3', ctxWith({}))).toBe(true);
+    expect(evalFormula('3>=3', ctxWith({}))).toBe(true);
+    expect(evalFormula('"a"&"b"&1', ctxWith({}))).toBe('ab1');
+  });
+
+  test('functions', () => {
+    expect(evalFormula('SUM(1,2,3)', ctxWith({}))).toBe(6);
+    expect(evalFormula('ROUND(3.14159,2)', ctxWith({}))).toBe(3.14);
+    expect(evalFormula('ABS(-5)', ctxWith({}))).toBe(5);
+    expect(evalFormula('SQRT(16)', ctxWith({}))).toBe(4);
+    expect(evalFormula('POWER(2,10)', ctxWith({}))).toBe(1024);
+    expect(evalFormula('MOD(7,3)', ctxWith({}))).toBe(1);
+    expect(evalFormula('LEN("hello")', ctxWith({}))).toBe(5);
+    expect(evalFormula('UPPER("abc")', ctxWith({}))).toBe('ABC');
+    expect(evalFormula('LEFT("hello",2)', ctxWith({}))).toBe('he');
+    expect(evalFormula('RIGHT("hello",2)', ctxWith({}))).toBe('lo');
+    expect(evalFormula('AND(1>0,2>1)', ctxWith({}))).toBe(true);
+    expect(evalFormula('OR(FALSE,1)', ctxWith({}))).toBe(true);
+    expect(evalFormula('NOT(TRUE)', ctxWith({}))).toBe(false);
+    expect(evalFormula('CONCAT("x","y")', ctxWith({}))).toBe('xy');
+    expect(evalFormula('INT(3.9)', ctxWith({}))).toBe(3);
+  });
+
+  test('cell refs and ranges', () => {
+    const ctx = ctxWith({ A1: 10, A2: 20, A3: 30, B1: 'x' });
+    expect(evalFormula('A1+A2', ctx)).toBe(30);
+    expect(evalFormula('SUM(A1:A3)', ctx)).toBe(60);
+    expect(evalFormula('AVERAGE(A1:A3)', ctx)).toBe(20);
+    expect(evalFormula('COUNT(A1:B1)', ctx)).toBe(1); // only the numeric cell counts
+    expect(evalFormula('COUNTA(A1:B1)', ctx)).toBe(2);
+    expect(evalFormula('MAX(A1:A3)', ctx)).toBe(30);
+    expect(evalFormula('MIN(A1:A3)', ctx)).toBe(10);
+  });
+
+  test('IF and IFERROR', () => {
+    expect(evalFormula('IF(1>0,"yes","no")', ctxWith({}))).toBe('yes');
+    expect(evalFormula('IF(0,"yes","no")', ctxWith({}))).toBe('no');
+    expect(evalFormula('IFERROR(1/0,"fallback")', ctxWith({}))).toBe('fallback');
+    expect(evalFormula('IFERROR(5,"fallback")', ctxWith({}))).toBe(5);
+  });
+
+  test('errors', () => {
+    expect(evalFormula('1/0', ctxWith({}))).toBe(ERRORS.div0);
+    expect(evalFormula('NOSUCHFN(1)', ctxWith({}))).toBe(ERRORS.name);
+    expect(evalFormula('"a"+1', ctxWith({}))).toBe(ERRORS.value);
+    expect(evalCell('=SUM(A1:A2)', ctxWith({}))).toBe(0); // blank cells sum to 0 (Excel semantics)
+    expect(evalCell('=SUM(A1:A2)', ctxWith({ A1: 1, A2: 2 }))).toBe(3);
+  });
+
+  test('cross-sheet references', () => {
+    const ctx: FormulaContext = {
+      cell: (sheet, row, col) => (sheet === 'Data' ? 7 : cellLabel(row, col) === 'A1' ? 3 : undefined),
+      sheetNames: () => ['Sheet1', 'Data'],
+    };
+    expect(evalFormula("'Data'!A1+A1", ctx)).toBe(10);
+    expect(evalFormula('Data!A1*2', ctx)).toBe(14);
+  });
+
+  test('quoted strings with escapes', () => {
+    expect(evalFormula('"say ""hi"""', ctxWith({}))).toBe('say "hi"');
+  });
+});
+
+describe('formula: computeWorkbook', () => {
+  const sheets = migrateSheetContent({
+    sheets: [
+      {
+        name: 'Budget',
+        headers: ['Item', 'Amount'],
+        rows: [
+          ['Rent', 1200],
+          ['Food', 400],
+          ['=SUM(B2:B3)', 0], // placeholder raw overwritten below
+        ],
+      },
+    ],
+  });
+  // rebuild with formulas
+  sheets.sheets[0].rows[2] = ['Total', '=SUM(B1:B2)'];
+
+  test('computes formulas over the grid', () => {
+    const { grids, errors } = computeWorkbook(sheets.sheets);
+    expect(grids[0][2][1]).toBe(1600);
+    expect(errors.length).toBe(0);
+  });
+
+  test('detects cycles and div0', () => {
+    const s2 = migrateSheetContent({
+      sheets: [{ name: 'X', headers: ['A', 'B'], rows: [['=B2', '=1/0'], ['=A1', '5']] }],
+    });
+    const { errors } = computeWorkbook(s2.sheets);
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.some(e => e.error === ERRORS.div0 || e.error === ERRORS.cycle)).toBe(true);
+  });
+
+  test('chained formulas resolve in any order', () => {
+    const s3 = migrateSheetContent({
+      sheets: [{ name: 'S', headers: ['A', 'B'], rows: [['=A2*2', '=5'], ['=B2+1', '5']] }],
+    });
+    // A2 (row2) = B2 + 1; B1 = A2*2; B2 = 5 → A2=6, B1=12
+    const { grids, errors } = computeWorkbook(s3.sheets);
+    expect(grids[0][0][0]).toBe(12);
+    expect(grids[0][1][0]).toBe(6);
+    expect(errors.length).toBe(0);
+  });
+});
+
+describe('formula: helpers', () => {
+  test('colLetters / parseRef round-trip', () => {
+    expect(colLetters(1)).toBe('A');
+    expect(colLetters(26)).toBe('Z');
+    expect(colLetters(27)).toBe('AA');
+    expect(parseRef('AA10')).toEqual({ row: 10, col: 27 });
+    expect(parseRef('A1')).toEqual({ row: 1, col: 1 });
+  });
+});
+
+// ------------------------------------------------------------------
+// Richtext
+// ------------------------------------------------------------------
+
+describe('richtext', () => {
+  test('parses bold, italic and links', () => {
+    const runs = parseInline('plain **bold** *it* and [Z.ai](https://z.ai) end');
+    expect(runs.find(r => r.bold)?.text).toBe('bold');
+    expect(runs.find(r => r.italic)?.text).toBe('it');
+    expect(runs.find(r => r.link)?.link).toBe('https://z.ai');
+    expect(runs.filter(r => !r.bold && !r.italic && !r.link).map(r => r.text).join('')).toContain('plain');
+  });
+  test('plain text is one run', () => {
+    expect(parseInline('hello')).toEqual([{ text: 'hello' }]);
+  });
+});
+
+// ------------------------------------------------------------------
+// Intent classification
+// ------------------------------------------------------------------
+
+describe('harness: intent', () => {
+  test('converts are detected', () => {
+    expect(classifyInstruction('Convert this Word document into a PowerPoint presentation', 'doc').action).toBe('convert');
+    expect(classifyInstruction('Turn this deck into a spreadsheet', 'slides').targetType).toBe('sheet');
+    expect(classifyInstruction('convert the pdf to word', 'pdf').targetType).toBe('doc');
+    expect(classifyInstruction('summarize this pdf into a two-page document', 'pdf').action).toBe('convert');
+  });
+  test('plain edits stay edits', () => {
+    expect(classifyInstruction('Make this presentation more professional', 'slides').action).toBe('edit');
+    expect(classifyInstruction('Add three slides explaining the architecture', 'slides').action).toBe('edit');
+    expect(classifyInstruction('Rewrite this report in a formal tone', 'pdf').action).toBe('edit');
+    expect(classifyInstruction('Fix errors in these formulas', 'sheet').action).toBe('edit');
+    expect(classifyInstruction('Improve the formatting without changing the content', 'doc').action).toBe('edit');
+  });
+});
+
+// ------------------------------------------------------------------
+// Skill registry
+// ------------------------------------------------------------------
+
+describe('skill registry', () => {
+  test('four skills registered, one per document type', () => {
+    const summary = registrySummary();
+    expect(summary.count).toBe(4);
+    expect(SKILLS.map(s => s.docType).sort()).toEqual(['doc', 'pdf', 'sheet', 'slides']);
+  });
+  test('each skill declares capabilities and integration points', () => {
+    for (const s of SKILLS) {
+      expect(s.capabilities.length).toBeGreaterThan(3);
+      expect(s.operations.length).toBeGreaterThan(3);
+      expect(s.integration.length).toBeGreaterThan(2);
+      expect(s.imports.length).toBeGreaterThan(0);
+    }
+  });
+});
+
+// ------------------------------------------------------------------
+// Validators
+// ------------------------------------------------------------------
+
+describe('validators', () => {
+  test('slides: good deck passes', () => {
+    const report = validateContent('slides', {
+      theme: 'carbon',
+      slides: [
+        { layout: 'title', title: 'Deck' },
+        { layout: 'bullets', title: 'Slide', bullets: ['a', 'b'] },
+        { layout: 'closing', title: 'Bye' },
+      ],
+    });
+    expect(report.ok).toBe(true);
+  });
+
+  test('slides: single-slide and bad charts fail', () => {
+    expect(validateContent('slides', { slides: [] }).ok).toBe(false);
+    const bad = validateContent('slides', {
+      slides: [
+        { layout: 'bullets', title: 'not title' },
+        { layout: 'chart', title: 'chart', chart: { kind: 'bar', data: [{ label: 'a', value: 1 }] } },
+      ],
+    });
+    expect(bad.ok).toBe(false);
+    expect(bad.issues.some(i => i.message.includes('first slide'))).toBe(true);
+    expect(bad.issues.some(i => i.message.includes('2 data points'))).toBe(true);
+  });
+
+  test('doc: table column mismatches are errors', () => {
+    const report = validateContent('doc', {
+      title: 'T',
+      blocks: [
+        { id: '1', kind: 'paragraph', text: 'hi' },
+        { id: '2', kind: 'table', text: '', rows: [['a', 'b'], ['c']] },
+      ],
+    });
+    expect(report.ok).toBe(false);
+  });
+
+  test('pdf: annotations and settings validated', () => {
+    const bad = validateContent('pdf', {
+      title: 'T', subtitle: '',
+      blocks: [{ id: '1', kind: 'paragraph', text: 'x' }],
+      annotations: [],
+      settings: { pageSize: 'A5' as 'A4' },
+    });
+    expect(bad.ok).toBe(false);
+    expect(bad.issues.some(i => i.message.includes('page size'))).toBe(true);
+  });
+
+  test('sheet: legacy content migrates + formulas checked', () => {
+    const report = validateContent('sheet', {
+      sheetName: 'Old',
+      headers: ['A', 'B'],
+      rows: [[1, 2], ['=SUM(A2:B2)', '=A2*2']],
+    });
+    expect(report.ok).toBe(true);
+  });
+
+  test('sheet: row length mismatch is an error', () => {
+    const report = validateContent('sheet', {
+      sheets: [{ name: 'S', headers: ['A', 'B'], rows: [[1, 2], [3]] }],
+    });
+    expect(report.ok).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------
+// Round-trips: our exporters → our importers
+// ------------------------------------------------------------------
+
+describe('pptx round-trip', () => {
+  test('buildPptx → importPptx keeps slides, bullets, notes', async () => {
+    const content = {
+      theme: 'carbon',
+      slides: [
+        { layout: 'title', title: 'Round Trip Deck', subtitle: 'sub' },
+        { layout: 'bullets', title: 'Points', bullets: ['Alpha', 'Beta'], notes: 'speak slowly' },
+        { layout: 'closing', title: 'Thanks' },
+      ],
+    };
+    const buf = await buildPptx('Round Trip Deck', content);
+    expect(buf.length).toBeGreaterThan(5000);
+    expect(buf.subarray(0, 2).toString('latin1')).toBe('PK');
+
+    const { content: imported } = await PPTX_SKILL.importPptx(buf);
+    expect(imported.slides.length).toBe(3);
+    expect(imported.slides[0].title).toContain('Round Trip Deck');
+    expect(imported.slides[1].bullets).toEqual(['Alpha', 'Beta']);
+    expect(imported.slides[1].notes).toBe('speak slowly');
+  });
+});
+
+describe('docx round-trip', () => {
+  test('buildDocx → importDocx keeps headings, paragraphs, tables, lists', async () => {
+    const content = {
+      title: 'Round Trip Doc',
+      blocks: [
+        { id: '1', kind: 'heading1', text: 'Intro' },
+        { id: '2', kind: 'paragraph', text: 'Hello world paragraph.' },
+        { id: '3', kind: 'bullets', text: '', items: ['one', 'two'] },
+        { id: '4', kind: 'table', text: '', rows: [['H1', 'H2'], ['a', 'b'], ['c', 'd']] },
+        { id: '5', kind: 'heading2', text: 'End' },
+      ],
+    };
+    const buf = await buildDocx(content);
+    expect(buf.subarray(0, 2).toString('latin1')).toBe('PK');
+
+    const { content: imported } = await DOCX_SKILL.importDocx(buf);
+    expect(imported.title).toBe('Round Trip Doc');
+    const kinds = imported.blocks.map(b => b.kind);
+    expect(kinds).toContain('heading1');
+    expect(kinds).toContain('bullets');
+    expect(kinds).toContain('table');
+    const table = imported.blocks.find(b => b.kind === 'table');
+    expect(table?.rows?.[0]).toEqual(['H1', 'H2']);
+    expect(imported.blocks.some(b => b.kind === 'paragraph' && b.text.includes('Hello world'))).toBe(true);
+  });
+});
+
+describe('xlsx round-trip', () => {
+  test('buildXlsx → importXlsx keeps data and formulas', async () => {
+    const content = {
+      sheets: [{
+        name: 'Data',
+        headers: ['Item', 'Amount'],
+        rows: [['Rent', 1200], ['Food', 400], ['Total', '=SUM(B2:B3)']],
+      }],
+    };
+    const buf = await buildXlsx(content);
+    expect(buf.subarray(0, 2).toString('latin1')).toBe('PK');
+
+    const { content: imported } = await XLSX_SKILL.importXlsx(buf);
+    expect(imported.sheets.length).toBe(1);
+    expect(imported.sheets[0].name).toBe('Data');
+    expect(imported.sheets[0].rows[0]).toEqual(['Rent', 1200]);
+    expect(imported.sheets[0].rows[2][1]).toBe('=SUM(B2:B3)');
+  });
+});
+
+describe('pdf round-trip', () => {
+  test('buildPdf → importPdf extracts title and body text', async () => {
+    const content = {
+      title: 'Round Trip Report',
+      subtitle: 'a test',
+      blocks: [
+        { id: '1', kind: 'heading1', text: 'Findings' },
+        { id: '2', kind: 'paragraph', text: 'The quick brown fox jumps over the lazy dog repeatedly.' },
+        { id: '3', kind: 'bullets', text: '', items: ['first item', 'second item'] },
+      ],
+      settings: { showPageNumbers: false },
+    };
+    const buf = await buildPdf('Round Trip Report', content);
+    expect(buf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
+
+    const { content: imported } = PDF_SKILL.importPdf(buf);
+    const allText = imported.blocks.map(b => b.kind === 'bullets' ? (b.items ?? []).join(' ') : b.text).join(' ');
+    expect(allText).toContain('fox jumps');
+    expect(allText).toContain('Findings');
+    expect(imported.blocks.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+// ------------------------------------------------------------------
+// Export builders: images / tables in docx & pdf
+// ------------------------------------------------------------------
+
+describe('export upgrades', () => {
+  test('docx with table + settings builds', async () => {
+    const buf = await buildDocx({
+      title: 'With table',
+      blocks: [
+        { id: '1', kind: 'paragraph', text: 'See [Z.ai](https://z.ai) for more.' },
+        { id: '2', kind: 'table', text: '', rows: [['A', 'B'], ['1', '2']] },
+      ],
+      settings: { margins: { top: 1, right: 1, bottom: 1, left: 1 }, showPageNumbers: true, headerText: 'hdr' },
+    });
+    expect(buf.length).toBeGreaterThan(4000);
+  });
+
+  test('pdf with table, landscape letter and margins builds', async () => {
+    const buf = await buildPdf('Report', {
+      title: 'Report', subtitle: '',
+      blocks: [
+        { id: '1', kind: 'table', text: '', rows: [['X', 'Y'], ['1', '2'], ['3', '4']] },
+        { id: '2', kind: 'callout', text: 'Important note here' },
+      ],
+      annotations: [{ id: 'a1', text: 'Review this', author: 'QA' }],
+      settings: { pageSize: 'LETTER', orientation: 'landscape', margin: 70 },
+    });
+    expect(buf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
+    expect(buf.length).toBeGreaterThan(1500);
+  });
+
+  test('xlsx multi-sheet export builds', async () => {
+    const buf = await buildXlsx({
+      sheets: [
+        { name: 'One', headers: ['A'], rows: [[1], [2]] },
+        { name: 'Two', headers: ['B'], rows: [['x']] },
+      ],
+    });
+    expect(buf.length).toBeGreaterThan(3000);
+  });
+});

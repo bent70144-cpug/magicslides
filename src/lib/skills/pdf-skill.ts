@@ -106,75 +106,213 @@ function extractStrings(opStream: string): { text: string; start: number; end: n
   return out;
 }
 
-/** All content streams in the file, inflated where needed. */
-function contentStreams(buf: Buffer): string[] {
+/** All PDF objects with their (inflated) streams, keyed by object number.
+ *  Streams are located via object headers — the bare word "stream" also
+ *  appears as random bytes inside compressed binary data. */
+function parseObjects(buf: Buffer): Map<number, { dict: string; stream?: string }> {
   const bin = buf.toString('latin1');
-  const streams: string[] = [];
-  const re = /stream\r?\n/g;
+  const objects = new Map<number, { dict: string; stream?: string }>();
+
+  const objRe = /(\d+)\s+\d+\s+obj\b/g;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(bin)) !== null) {
-    const start = m.index + m[0].length;
-    const end = bin.indexOf('endstream', start);
-    if (end === -1) break;
-    const slice = bin.slice(start, end);
-    const dictStart = Math.max(0, m.index - 600);
-    const dict = bin.slice(dictStart, m.index);
-    const isFlate = /\/FlateDecode/.test(dict);
-    try {
-      const bytes = Buffer.from(slice, 'latin1');
-      const data = isFlate ? zlib.inflateSync(bytes) : bytes;
-      streams.push(data.toString('latin1'));
-    } catch {
+  while ((m = objRe.exec(bin)) !== null) {
+    const objNum = Number(m[1]);
+    const objStart = m.index;
+    const objEnd = bin.indexOf('endobj', objStart);
+    if (objEnd === -1) continue;
+    const objText = bin.slice(objStart, objEnd);
+
+    const streamIdx = objText.search(/stream\r?\n/);
+    if (streamIdx === -1) {
+      objects.set(objNum, { dict: objText });
+    } else {
+      const dict = objText.slice(0, streamIdx);
+      const marker = objText.slice(streamIdx).match(/stream\r?\n/)?.[0] ?? 'stream\n';
+      const dataStart = objStart + streamIdx + marker.length;
+      const dataEnd = bin.indexOf('endstream', dataStart);
+      if (dataEnd === -1) continue;
+      const slice = bin.slice(dataStart, dataEnd);
+      let data: Buffer;
       try {
-        streams.push(zlib.inflateSync(Buffer.from(slice, 'latin1')).toString('latin1'));
+        const bytes = Buffer.from(slice, 'latin1');
+        data = /\/FlateDecode/.test(dict) ? zlib.inflateSync(bytes) : bytes;
       } catch {
-        // undecodable stream — skip
+        try {
+          data = zlib.inflateSync(Buffer.from(slice, 'latin1'), { finishFlush: zlib.constants.Z_SYNC_FLUSH });
+        } catch {
+          data = Buffer.from('');
+        }
       }
+      objects.set(objNum, { dict, stream: data.toString('latin1') });
+      objRe.lastIndex = dataEnd;
     }
-    re.lastIndex = end;
   }
-  return streams;
+  return objects;
 }
 
-/** Lines of text with the font size that showed them. */
-function extractLines(stream: string): ExtractedLine[] {
+// ------------------------------------------------------------------
+// ToUnicode CMap parsing — maps CID codes (hex) to unicode text.
+// Needed for subset fonts (pdfkit and most modern PDF generators).
+// ------------------------------------------------------------------
+
+function hexToString(hex: string): string {
+  const clean = hex.replace(/\s+/g, '');
+  let out = '';
+  if (clean.length % 4 === 0) {
+    // UTF-16 code units: 4 hex digits each (<0054> = 'T', surrogate pairs ok)
+    for (let i = 0; i + 4 <= clean.length; i += 4) {
+      out += String.fromCharCode(parseInt(clean.slice(i, i + 4), 16));
+    }
+  } else {
+    // legacy 2-hex-digit codes (<54> = 'T')
+    for (let i = 0; i + 2 <= clean.length; i += 2) {
+      out += String.fromCharCode(parseInt(clean.slice(i, i + 2), 16));
+    }
+  }
+  return out;
+}
+
+/** Parse one CMap stream body into a CID → text table. */
+function parseCMap(cmap: string): Map<string, string> {
+  const map = new Map<string, string>();
+
+  // bfchar: <cid> <unicode>
+  const bfcharBlocks = cmap.match(/beginbfchar([\s\S]*?)endbfchar/g) ?? [];
+  for (const block of bfcharBlocks) {
+    const pairs = block.match(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/g) ?? [];
+    for (const pair of pairs) {
+      const m = pair.match(/<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>/);
+      if (m) map.set(m[1].toUpperCase(), hexToString(m[2]));
+    }
+  }
+
+  // bfrange: <start> <end> <base> or <start> <end> [<u1> <u2> ...]
+  const bfrangeBlocks = cmap.match(/beginbfrange([\s\S]*?)endbfrange/g) ?? [];
+  for (const block of bfrangeBlocks) {
+    const lines = block.split('\n').map(l => l.trim()).filter(Boolean);
+    for (const line of lines) {
+      const arrayMatch = line.match(/^<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*\[(.*)\]$/);
+      if (arrayMatch) {
+        const targets = arrayMatch[3].match(/<([0-9A-Fa-f]+)>/g) ?? [];
+        const start = parseInt(arrayMatch[1], 16);
+        targets.forEach((t, i) => {
+          const cid = start + i;
+          map.set(cid.toString(16).toUpperCase().padStart(arrayMatch[1].length, '0'), hexToString(t.slice(1, -1)));
+        });
+        continue;
+      }
+      const baseMatch = line.match(/^<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>$/);
+      if (baseMatch) {
+        const start = parseInt(baseMatch[1], 16);
+        const end = parseInt(baseMatch[2], 16);
+        const base = parseInt(baseMatch[3], 16);
+        for (let cid = start; cid <= end; cid++) {
+          map.set(cid.toString(16).toUpperCase().padStart(baseMatch[1].length, '0'), String.fromCharCode(base + (cid - start)));
+        }
+      }
+    }
+  }
+  return map;
+}
+
+/** Resolve per-font CID tables: resource name (/F2) → CID → text.
+ *  Walks page resource dicts → font objects → their ToUnicode CMaps. Also
+ *  returns a merged table as fallback for unknown fonts. */
+function buildFontMaps(objects: Map<number, { dict: string; stream?: string }>): {
+  byName: Map<string, Map<string, string>>;
+  merged: Map<string, string>;
+} {
+  const byName = new Map<string, Map<string, string>>();
+  const merged = new Map<string, string>();
+
+  // font name → font object number, from every resource dict in the file
+  const fontRefs = new Map<string, number>();
+  for (const { dict } of objects.values()) {
+    const fontDict = dict.match(/\/Font\s*<<([\s\S]*?)>>/);
+    if (!fontDict) continue;
+    const pairs = fontDict[1].matchAll(/\/(F\d+)\s+(\d+)\s+0\s+R/g);
+    for (const [, name, num] of pairs) {
+      if (!fontRefs.has(name)) fontRefs.set(name, Number(num));
+    }
+  }
+
+  for (const [name, num] of fontRefs) {
+    const fontObj = objects.get(num);
+    if (!fontObj) continue;
+    const toUni = fontObj.dict.match(/\/ToUnicode\s+(\d+)\s+0\s+R/)?.[1];
+    if (!toUni) continue;
+    const cmapObj = objects.get(Number(toUni));
+    if (!cmapObj?.stream || !cmapObj.stream.includes('begincmap')) continue;
+    const map = parseCMap(cmapObj.stream);
+    byName.set(name, map);
+    for (const [k, v] of map) {
+      if (!merged.has(k)) merged.set(k, v);
+    }
+  }
+  return { byName, merged };
+}
+
+/** Decode a PDF hex string into text using the CID table. */
+function decodeHexString(hex: string, cids: Map<string, string>): string {
+  const clean = hex.replace(/\s+/g, '');
+  if (clean.length === 0) return '';
+  const digits = clean.length % 4 === 0 ? 4 : 2;
+  let out = '';
+  for (let i = 0; i + digits <= clean.length; i += digits) {
+    const code = clean.slice(i, i + digits).toUpperCase();
+    const mapped = cids.get(code) ?? cids.get(code.slice(-2)) ?? cids.get(code.padStart(4, '0'));
+    if (mapped) out += mapped;
+  }
+  return out;
+}
+
+/** Lines of text with the font size that showed them. Tracks the active font
+ *  resource so each hex string decodes through the correct font's CMap. */
+function extractLines(stream: string, fonts: { byName: Map<string, Map<string, string>>; merged: Map<string, string> }): ExtractedLine[] {
   const lines: ExtractedLine[] = [];
-  // process each BT…ET text block
   const btBlocks = stream.match(/BT[\s\S]*?ET/g) ?? [stream];
   for (const bt of btBlocks) {
     let size = 0;
-    const ops = bt;
-    // walk through the block, tracking the last Tf size and emitting Tj/TJ text
-    const tokens = ops.match(/\/[A-Za-z0-9.#+-]+\s+([\d.]+)\s+Tf|\((?:[^()\\]|\\.|\((?:[^()\\]|\\.)*\))*\)\s*Tj|\[.*?\]\s*TJ|T\*|Td|TD/g) ?? [];
+    let activeMap = fonts.merged;
     let pending: string[] = [];
     const flush = () => {
-      if (pending.length) {
-        lines.push({ size, text: pending.join(' ').trim() });
-        pending = [];
-      }
+      const text = pending.join(' ').trim();
+      if (text) lines.push({ size, text });
+      pending = [];
     };
-    for (const tok of tokens) {
-      if (/Tf$/.test(tok)) {
-        const fs = Number(tok.match(/([\d.]+)\s+Tf$/)?.[1] ?? 0);
+    // operators that change the text matrix end the current visual line
+    const opRe = /\/(F\d+)\s+([\d.]+)\s+Tf|\(((?:[^()\\]|\\.)*)\)\s*Tj|<([0-9A-Fa-f\s]+)>\s*Tj|\[([\s\S]*?)\]\s*TJ|T\*|\bTd\b|\bTD\b|\bTm\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = opRe.exec(bt)) !== null) {
+      if (m[1] !== undefined) {
+        const fs = Number(m[2]);
         if (fs > 0) size = fs;
-        continue;
-      }
-      if (/Tj$/.test(tok)) {
-        const inner = tok.slice(0, -3).trim();
-        const parts = extractStrings(inner);
-        const text = parts.map(p => p.text).join('');
+        activeMap = fonts.byName.get(m[1]) ?? fonts.merged;
+      } else if (m[3] !== undefined) {
+        // literal string
+        const text = decodePdfString(m[3]);
         if (text.trim()) pending.push(text);
-        continue;
-      }
-      if (/TJ$/.test(tok)) {
-        const inner = tok.slice(0, -3).trim();
-        const parts = extractStrings(inner);
-        const text = parts.map(p => p.text).join('');
+      } else if (m[4] !== undefined) {
+        // hex string with direct Tj
+        const text = decodeHexString(m[4], activeMap);
         if (text.trim()) pending.push(text);
-        continue;
-      }
-      if (/^(T\*|Td|TD)/.test(tok)) {
-        // line-move operator ends the current visual line
+      } else if (m[5] !== undefined) {
+        // TJ array — one text run; concatenate parts directly (kern numbers
+        // between parts are letter adjustments, not spaces)
+        const inner = m[5];
+        let run = '';
+        const partRe = /<([0-9A-Fa-f\s]+)>|\(((?:[^()\\]|\\.)*)\)/g;
+        let pm: RegExpExecArray | null;
+        while ((pm = partRe.exec(inner)) !== null) {
+          if (pm[1] !== undefined) {
+            run += decodeHexString(pm[1], activeMap);
+          } else if (pm[2] !== undefined) {
+            run += decodePdfString(pm[2]);
+          }
+        }
+        if (run.trim()) pending.push(run);
+      } else {
+        // line-move operator (T*, Td, TD, Tm)
         flush();
       }
     }
@@ -190,8 +328,13 @@ function importPdf(buffer: Buffer | ArrayBuffer): { content: PdfContent; issues:
   }
 
   const issues: string[] = [];
-  const streams = contentStreams(buf);
-  const allLines: ExtractedLine[] = streams.flatMap(extractLines);
+  const objects = parseObjects(buf);
+  const fonts = buildFontMaps(objects);
+  // page content streams: objects with stream data that contain text ops
+  const contentStreams = [...objects.values()]
+    .map(o => o.stream)
+    .filter((s): s is string => !!s && /\bBT\b|\bTf\b|\bTj\b|\bTJ\b/.test(s));
+  const allLines: ExtractedLine[] = contentStreams.flatMap(s => extractLines(s, fonts));
 
   if (allLines.length === 0) {
     throw new Error('No extractable text found — this PDF may be scanned or fully encrypted.');

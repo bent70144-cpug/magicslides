@@ -73,7 +73,7 @@ function splitBody(bodyXml: string): { type: 'p' | 'tbl'; xml: string }[] {
   const re = /<(w:p|w:tbl)\b[^>]*(\/>|>[\s\S]*?<\/\1>)/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(bodyXml)) !== null) {
-    out.push({ type: m[1] as 'p' | 'tbl', xml: m[0] });
+    out.push({ type: m[1] === 'w:tbl' ? 'tbl' : 'p', xml: m[0] });
   }
   return out;
 }

@@ -141,21 +141,15 @@ async function imageBlock(b: Block): Promise<Paragraph> {
     });
   }
 
-  const children: Paragraph[] = [
-    new Paragraph({
-      children: [new ImageRun({ data, transformation: { width, height } })],
-      alignment: AlignmentType.CENTER,
-      spacing: { before: 120, after: 60 },
-    }),
-  ];
-  if (b.caption) {
-    children.push(new Paragraph({
-      children: [new TextRun({ text: b.caption, italics: true, color: '71717A', size: 18 })],
-      alignment: AlignmentType.CENTER,
-      spacing: { after: 140 },
-    }));
-  }
-  return children[0];
+  // determine image type from the data-url mime (default png)
+  const mime = url.match(/^data:image\/(png|jpe?g|gif|bmp|webp);/i)?.[1]?.toLowerCase() ?? 'png';
+  const type = mime === 'jpeg' ? 'jpg' : mime;
+
+  return new Paragraph({
+    children: [new ImageRun({ type: type as 'png' | 'jpg' | 'gif' | 'bmp', data, transformation: { width, height } })],
+    alignment: AlignmentType.CENTER,
+    spacing: { before: 120, after: 60 },
+  });
 }
 
 // ------------------------------------------------------------------
@@ -218,7 +212,7 @@ export async function buildDocx(content: DocContent): Promise<Buffer> {
         document: { run: { font, size: 22 } },
         heading1: { run: { font, size: 32, bold: true, color: '18181B' } },
         heading2: { run: { font, size: 26, bold: true, color: '3F3F46' } },
-        hyperlink: { run: { color: '059669', underline: true } },
+        hyperlink: { run: { color: '059669', underline: {} } },
       },
     },
     sections: [{

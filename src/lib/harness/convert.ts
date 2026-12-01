@@ -10,7 +10,7 @@ import { XLSX_SKILL } from '../skills/xlsx-skill';
 import { DOCX_SKILL } from '../skills/docx-skill';
 import { PDF_SKILL } from '../skills/pdf-skill';
 import {
-  DocType, migrateSheetContent,
+  DocType, SlidesContent, migrateSheetContent,
 } from '../types';
 import { normalizeDocContent, normalizePdfContent, normalizeSlidesContent } from '../prompts';
 import { validateContent } from '../validate';

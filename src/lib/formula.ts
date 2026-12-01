@@ -325,12 +325,14 @@ class Parser {
       return cond === true || (typeof cond === 'number' && cond !== 0) ? then : els;
     }
     if (name === 'IFERROR') {
-      const first = this.expr();
+      // argument errors must be caught, not thrown — evaluate the first arg
+      // through a guarded wrapper that converts FormulaError to its error string
+      const first = this.guardedArg();
       this.expect('comma');
       const fallback = this.expr();
       this.expect('rp');
       if (isFormulaError(first)) return fallback;
-      try { return first; } catch { return fallback; }
+      return first;
     }
     // eager args: flat list, ranges stay flattened
     const args: (FormulaValue | FormulaValue[])[] = [];
@@ -345,7 +347,17 @@ class Parser {
     return applyFn(name, args);
   }
 
-  /** a function argument: value or range (range collects as flat list) */
+  /** function argument that traps formula errors (for IFERROR) */
+  private guardedArg(): FormulaValue {
+    try {
+      return this.fnArg() as FormulaValue;
+    } catch (err) {
+      if (err instanceof FormulaError) return ERRORS[err.kind];
+      throw err;
+    }
+  }
+
+  /** function argument: value or range (range collects as flat list) */
   private fnArg(): FormulaValue | FormulaValue[] {
     const t = this.peek();
     if (!t) throw new FormulaError('parse');
@@ -382,6 +394,11 @@ function numbers(args: (FormulaValue | FormulaValue[])[]): number[] {
 }
 
 function applyFn(name: string, rawArgs: (FormulaValue | FormulaValue[])[]): FormulaValue {
+  // Excel semantics: an error value inside any argument propagates
+  const flatArgs = flatten(rawArgs);
+  const errorArg = flatArgs.find(v => isFormulaError(v));
+  if (errorArg !== undefined) return errorArg;
+
   const fns: Record<string, (args: (FormulaValue | FormulaValue[])[]) => FormulaValue> = {
     SUM: a => numbers(a).reduce((x, y) => x + y, 0),
     AVERAGE: a => { const ns = numbers(a); if (!ns.length) throw new FormulaError('div0'); return ns.reduce((x, y) => x + y, 0) / ns.length; },
@@ -454,10 +471,7 @@ function toNumber(v: FormulaValue): number {
 }
 
 function numericAdd(a: FormulaValue, b: FormulaValue): FormulaValue {
-  if (typeof a === 'string' || typeof b === 'string') {
-    const na = Number(a), nb = Number(b);
-    if (!Number.isFinite(na) || !Number.isFinite(nb)) return `${stringify(a)}${stringify(b)}`;
-  }
+  // Excel semantics: '+' on a non-numeric string is #VALUE!; use '&' to concat
   return toNumber(a) + toNumber(b);
 }
 function numericSub(a: FormulaValue, b: FormulaValue): number { return toNumber(a) - toNumber(b); }
@@ -516,8 +530,20 @@ export function cellLabel(row: number, col: number): string {
   return `${colLetters(col)}${row}`;
 }
 
-/** Evaluate a formula body (without the leading '='). Throws FormulaError. */
+/** Evaluate a formula body (without the leading '='). Formula errors are
+ *  returned as their error-string values (matching Excel semantics) instead of
+ *  thrown; use evalFormulaStrict when throwing is needed. */
 export function evalFormula(body: string, ctx: FormulaContext): FormulaValue {
+  try {
+    return evalFormulaStrict(body, ctx);
+  } catch (err) {
+    if (err instanceof FormulaError) return ERRORS[err.kind];
+    return ERRORS.parse;
+  }
+}
+
+/** Throwing variant used internally where errors must propagate. */
+function evalFormulaStrict(body: string, ctx: FormulaContext): FormulaValue {
   const toks = tokenize(body);
   if (toks.length === 0) throw new FormulaError('parse');
   const p = new Parser(toks, ctx);
@@ -548,7 +574,7 @@ export function evalCell(raw: string | number | undefined, ctx: FormulaContext):
 
 export interface ComputedWorkbook {
   /** computed value per sheet per row/col (parallel to sheets[i].rows) */
-  grids: FormulaValue[][];
+  grids: FormulaValue[][][];
   /** error cells: [sheetName, label, errorValue] */
   errors: { sheet: string; cell: string; error: string; formula: string }[];
 }
@@ -611,7 +637,7 @@ export function computeWorkbook(sheets: WorksheetContent[]): ComputedWorkbook {
     return names.findIndex(n => n.toLowerCase() === target);
   };
 
-  const grids: FormulaValue[][] = sheets.map(() => []);
+  const grids: (FormulaValue[])[][] = sheets.map(() => []);
   sheets.forEach((sheet, si) => {
     sheet.rows.forEach((row, ri) => {
       const out: FormulaValue[] = [];

@@ -57,9 +57,9 @@ const MAX_ROWS = 200;
 const MAX_COLS = 30;
 
 async function importXlsx(buffer: Buffer | ArrayBuffer): Promise<{ content: SheetContent; issues: string[] }> {
-  const data = buffer instanceof Buffer ? buffer : new Uint8Array(buffer);
+  const data = buffer instanceof Buffer ? buffer : Buffer.from(new Uint8Array(buffer as ArrayBuffer));
   const wb = new ExcelJS.Workbook();
-  await wb.xlsx.load(data as ArrayBuffer);
+  await wb.xlsx.load(data as unknown as ArrayBuffer);
 
   const issues: string[] = [];
   const sheets: WorksheetContent[] = [];

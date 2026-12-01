@@ -1,7 +1,7 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
-import { Loader2, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { FileUp, Loader2, Plus, Sparkles, Trash2, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -36,6 +36,8 @@ const FILTERS: { value: string; label: string }[] = [
 export function Library() {
   const [docs, setDocs] = useState<DocListItem[] | null>(null);
   const [filter, setFilter] = useState('all');
+  const [importing, setImporting] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
   const openDocument = useApp(s => s.openDocument);
   const reset = useApp(s => s.reset);
 
@@ -65,6 +67,30 @@ export function Library() {
     }
   };
 
+  // ---- file import ----
+  const importFile = async (file: File) => {
+    setImporting(true);
+    try {
+      const body = new FormData();
+      body.append('file', file);
+      const res = await fetch('/api/import', { method: 'POST', body });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || `Import failed (${res.status})`);
+      }
+      await load();
+      openDocument(data);
+      toast.success(`Imported "${file.name}"`, {
+        description: data?.importIssues?.[0],
+      });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Import failed');
+    } finally {
+      setImporting(false);
+      if (fileInput.current) fileInput.current.value = '';
+    }
+  };
+
   const filtered = (docs ?? []).filter(d => filter === 'all' || d.type === filter);
 
   return (
@@ -72,10 +98,38 @@ export function Library() {
       <div className="mx-auto max-w-6xl px-4 py-10 sm:px-6">
         <div className="flex flex-wrap items-center gap-3">
           <h1 className="text-2xl font-bold tracking-tight">My documents</h1>
-          <Button size="sm" className="ml-auto gap-1.5" onClick={() => reset()}>
-            <Plus className="size-4" /> New document
-          </Button>
+          <div className="ml-auto flex items-center gap-2">
+            <input
+              ref={fileInput}
+              type="file"
+              accept=".pptx,.docx,.xlsx,.xlsm,.pdf"
+              className="hidden"
+              onChange={e => {
+                const file = e.target.files?.[0];
+                if (file) void importFile(file);
+              }}
+              aria-label="Import a document file"
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => fileInput.current?.click()}
+              disabled={importing}
+            >
+              {importing ? <Loader2 className="size-4 animate-spin" /> : <FileUp className="size-4" />}
+              Import file
+            </Button>
+            <Button size="sm" className="gap-1.5" onClick={() => reset()}>
+              <Plus className="size-4" /> New document
+            </Button>
+          </div>
         </div>
+
+        <p className="mt-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Upload className="size-3.5" />
+          Import .pptx, .docx, .xlsx or .pdf — the matching skill parses it and you can edit, restyle or convert it here.
+        </p>
 
         <Tabs value={filter} onValueChange={setFilter} className="mt-6">
           <TabsList>

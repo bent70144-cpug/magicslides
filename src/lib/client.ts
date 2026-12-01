@@ -18,11 +18,11 @@ export async function api<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
-export async function downloadExport(format: 'pptx' | 'docx' | 'xlsx' | 'pdf', title: string, content: unknown): Promise<void> {
+export async function downloadExport(format: 'pptx' | 'docx' | 'xlsx' | 'pdf', title: string, content: unknown, docType?: string): Promise<void> {
   const res = await fetch('/api/export', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ format, title, content }),
+    body: JSON.stringify({ format, title, content, ...(docType ? { docType } : {}) }),
   });
   if (!res.ok) {
     let message = `Export failed (${res.status})`;

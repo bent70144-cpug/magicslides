@@ -136,7 +136,7 @@ function renderTable(ctx: Ctx, b: Block) {
     }
     doc.rect(x0, y, ctx.width, h).stroke('#d4d4d8');
     for (let c = 1; c < cols; c++) {
-      doc.line(x0 + c * cellW, y, x0 + c * cellW, y + h).stroke('#e4e4e7');
+      doc.moveTo(x0 + c * cellW, y).lineTo(x0 + c * cellW, y + h).stroke('#e4e4e7');
     }
     doc.restore();
 

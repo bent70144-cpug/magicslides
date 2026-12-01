@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, Loader2, Save } from 'lucide-react';
+import { ArrowLeft, Check, CornerUpRight, Loader2, Save, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
@@ -9,21 +9,44 @@ import { useApp } from '@/store/app-store';
 import { api } from '@/lib/client';
 import { StoredDoc, TYPE_META } from '@/lib/types';
 import { SlidesEditor } from './slides-editor';
-import { BlocksEditor } from './blocks-editor';
+import { WordEditor } from './word-editor';
+import { PdfEditor } from './pdf-editor';
 import { SheetEditor } from './sheet-editor';
 import { ExportMenu } from './export-menu';
 import { TypeIcon } from '@/components/shared/brand';
+import { cn } from '@/lib/utils';
 
 type SaveState = 'saved' | 'saving' | 'dirty' | 'idle';
+
+interface AiEditResponse {
+  action: 'edit' | 'convert';
+  content?: unknown;
+  reason?: string;
+  doc?: StoredDoc;
+  issues?: string[];
+}
+
+const QUICK_INSTRUCTIONS = [
+  'Make it more professional',
+  'Improve the formatting without changing the content',
+  'Add more detail',
+  'Tighten it up',
+];
 
 export function EditorShell() {
   const current = useApp(s => s.current);
   const dirty = useApp(s => s.dirty);
   const markSaved = useApp(s => s.markSaved);
   const updateTitle = useApp(s => s.updateTitle);
+  const updateContent = useApp(s => s.updateContent);
+  const openDocument = useApp(s => s.openDocument);
   const setView = useApp(s => s.setView);
   const [saveState, setSaveState] = useState<SaveState>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // AI edit state
+  const [instruction, setInstruction] = useState('');
+  const [aiBusy, setAiBusy] = useState(false);
 
   // Debounced autosave — the store's `dirty` flag drives the "unsaved" display,
   // local state only tracks the async saving/saved transitions.
@@ -69,6 +92,49 @@ export function EditorShell() {
     }
   };
 
+  // ------------------------------------------------------------------
+  // AI contextual editing
+  // ------------------------------------------------------------------
+  const runInstruction = async (raw?: string) => {
+    if (!current) return;
+    const text = (raw ?? instruction).trim();
+    if (text.length < 3) {
+      toast.error('Describe what to change — e.g. "make the intro shorter".');
+      return;
+    }
+    setAiBusy(true);
+    try {
+      const res = await api<AiEditResponse>('/api/harness/edit', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: current.type,
+          title: current.title,
+          content: current.content,
+          instruction: text,
+          language: current.language,
+        }),
+      });
+
+      if (res.action === 'edit') {
+        updateContent(res.content);
+        toast.success(res.reason || 'Applied your edits', {
+          description: res.issues?.length ? res.issues.slice(0, 2).join(' · ') : undefined,
+        });
+        setInstruction('');
+      } else if (res.action === 'convert' && res.doc) {
+        openDocument(res.doc);
+        toast.success(res.reason || 'Converted document created', {
+          description: 'The converted document opened in a new tab of your library.',
+        });
+        setInstruction('');
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'The AI edit failed');
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
   if (!current) {
     return (
       <div className="flex flex-1 items-center justify-center p-10 text-center text-muted-foreground">
@@ -106,11 +172,42 @@ export function EditorShell() {
         </Button>
       </div>
 
+      {/* AI edit bar */}
+      <div className="flex flex-wrap items-center gap-2 border-b bg-muted/30 px-3 py-2">
+        <Sparkles className="size-4 shrink-0 text-primary" />
+        <input
+          value={instruction}
+          onChange={e => setInstruction(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter' && !aiBusy) void runInstruction(); }}
+          placeholder='Ask the AI to edit this document — e.g. "make it professional", "add 3 slides", "fix formulas", "convert to a presentation"'
+          className="min-w-0 flex-1 basis-64 bg-transparent text-sm outline-none placeholder:text-muted-foreground/70"
+          aria-label="AI edit instruction"
+          disabled={aiBusy}
+        />
+        <Button size="sm" className={cn('gap-1.5', aiBusy && 'opacity-80')} onClick={() => void runInstruction()} disabled={aiBusy}>
+          {aiBusy ? <Loader2 className="size-4 animate-spin" /> : <CornerUpRight className="size-4" />}
+          Apply
+        </Button>
+        <div className="hidden items-center gap-1.5 lg:flex">
+          {QUICK_INSTRUCTIONS.map(q => (
+            <button
+              key={q}
+              type="button"
+              onClick={() => void runInstruction(q)}
+              disabled={aiBusy}
+              className="rounded-full border bg-background px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50"
+            >
+              {q}
+            </button>
+          ))}
+        </div>
+      </div>
+
       {/* Editor body */}
       <div className="min-h-0 flex-1">
         {current.type === 'slides' && <SlidesEditor key={current.id} doc={current} />}
-        {current.type === 'doc' && <BlocksEditor key={current.id} doc={current} />}
-        {current.type === 'pdf' && <BlocksEditor key={current.id} doc={current} />}
+        {current.type === 'doc' && <WordEditor key={current.id} doc={current} />}
+        {current.type === 'pdf' && <PdfEditor key={current.id} doc={current} />}
         {current.type === 'sheet' && <SheetEditor key={current.id} doc={current} />}
       </div>
     </div>
