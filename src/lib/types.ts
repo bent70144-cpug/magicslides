@@ -168,33 +168,123 @@ export function sectionNumberFor(slides: Slide[], index: number): number {
 }
 
 // ---------- Doc / PDF blocks ----------
-export type BlockKind = 'heading1' | 'heading2' | 'paragraph' | 'bullets' | 'quote' | 'callout';
+export type BlockKind =
+  | 'heading1' | 'heading2'
+  | 'paragraph' | 'bullets'
+  | 'quote' | 'callout'
+  | 'table'    // data table: first row is the header row
+  | 'image';   // embedded picture (data-url or http url)
 
-export const BLOCK_KINDS: BlockKind[] = ['heading1', 'heading2', 'paragraph', 'bullets', 'quote', 'callout'];
+export const BLOCK_KINDS: BlockKind[] = [
+  'heading1', 'heading2', 'paragraph', 'bullets', 'quote', 'callout', 'table', 'image',
+];
+
+export type BlockAlign = 'left' | 'center' | 'right';
 
 export interface Block {
   id: string;
   kind: BlockKind;
   text: string;
   items?: string[];
+  /** table cells: rows[0] is the header row */
+  rows?: string[][];
+  /** image src (data-url or http url), also the link target when used with caption */
+  url?: string;
+  /** image caption / alt text */
+  caption?: string;
+  align?: BlockAlign;
 }
+
+/** Page-level settings for Word documents. */
+export interface DocSettings {
+  /** page margins in inches: top/right/bottom/left */
+  margins?: { top: number; right: number; bottom: number; left: number };
+  headerText?: string;
+  footerText?: string;
+  /** show page numbers in the footer */
+  showPageNumbers?: boolean;
+  fontFamily?: 'sans' | 'serif';
+}
+
+export const DEFAULT_DOC_SETTINGS: Required<Pick<DocSettings, 'fontFamily'>> & DocSettings = {
+  fontFamily: 'sans',
+};
 
 export interface DocContent {
   title: string;
   blocks: Block[];
+  settings?: DocSettings;
+}
+
+export interface PdfAnnotation {
+  id: string;
+  text: string;
+  author?: string;
+  /** id of the block this note is attached to (optional) */
+  targetBlock?: string;
+  createdAt?: string;
+}
+
+export interface PdfSettings {
+  pageSize?: 'A4' | 'LETTER';
+  orientation?: 'portrait' | 'landscape';
+  showPageNumbers?: boolean;
+  /** extra top/bottom/left/right margins in points */
+  margin?: number;
 }
 
 export interface PdfContent {
   title: string;
   subtitle: string;
   blocks: Block[];
+  annotations?: PdfAnnotation[];
+  settings?: PdfSettings;
 }
 
 // ---------- Sheet ----------
-export interface SheetContent {
-  sheetName: string;
+/** A single worksheet. Cells are raw values; formula cells are strings starting with '='. */
+export interface WorksheetContent {
+  name: string;
   headers: string[];
   rows: (string | number)[][];
+  /** optional chart built from this sheet's data */
+  chart?: ChartSpec;
+}
+
+/** Modern multi-workbook sheet content. */
+export interface SheetContent {
+  sheets: WorksheetContent[];
+}
+
+/** Legacy single-sheet shape stored before the multi-sheet upgrade. */
+interface LegacySheetContent {
+  sheetName?: string;
+  headers?: string[];
+  rows?: (string | number)[][];
+  sheets?: WorksheetContent[];
+}
+
+/** Coerce any stored sheet content (legacy or modern) into the modern shape. */
+export function migrateSheetContent(content: unknown): SheetContent {
+  const c = (content ?? {}) as LegacySheetContent;
+  if (Array.isArray(c.sheets) && c.sheets.length > 0) {
+    return {
+      sheets: c.sheets.map(s => ({
+        name: typeof s?.name === 'string' && s.name ? s.name : 'Sheet1',
+        headers: Array.isArray(s?.headers) ? s.headers : [],
+        rows: Array.isArray(s?.rows) ? s.rows : [],
+        ...(s?.chart ? { chart: s.chart } : {}),
+      })),
+    };
+  }
+  const headers = Array.isArray(c.headers) ? c.headers : ['Column 1'];
+  const rows = Array.isArray(c.rows) ? c.rows : [];
+  return { sheets: [{ name: c.sheetName || 'Sheet1', headers, rows }] };
+}
+
+/** First worksheet convenience (single-sheet callers). */
+export function primarySheet(content: SheetContent): WorksheetContent {
+  return content.sheets[0] ?? { name: 'Sheet1', headers: ['Column 1'], rows: [] };
 }
 
 // ---------- Outlines ----------

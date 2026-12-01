@@ -123,12 +123,14 @@ ${JSON.stringify(outline)}
 
 TASK: Write the full document using these block kinds:
 - "heading1" / "heading2": section headings (text = heading)
-- "paragraph": one solid paragraph, 3-6 sentences (text = paragraph body)
+- "paragraph": one solid paragraph, 3-6 sentences (text = paragraph body; inline **bold**, *italic* and [label](http://…url) links are allowed)
 - "bullets": a group of 3-6 bullet items (items = array of strings)
 - "quote": a notable quote or key statement (text = quote)
 - "callout": a highlighted key insight box (text = insight)
+- "table": a data table — {"kind":"table","rows":[["HeaderA","HeaderB"],["a","1"],["b","2"]]} with rows[0] the header row; use when the user asks for a comparison/pricing/data table
+- "image": a picture — {"kind":"image","caption":"optional caption","text":"one-line description of a fitting visual (used to generate the image later)"}
 Return JSON exactly in this shape:
-{"blocks":[{"kind":"...","text":"...","items":["..."]}]}
+{"blocks":[{"kind":"...","text":"...","items":["..."],"rows":[["..."]],"caption":"..."}]}
 Rules: cover every section of the outline, ${p.length} words overall, start with a heading1 and an intro paragraph. JSON only.`;
   }
 
@@ -143,8 +145,10 @@ TASK: Write the full report using these block kinds:
 - "bullets": 3-6 bullet items (items = array of strings)
 - "quote": notable statement
 - "callout": highlighted key insight box
+- "table": data table — {"kind":"table","rows":[["HeaderA","HeaderB"],["a","1"]]} with rows[0] the header row
+- "image": picture — {"kind":"image","caption":"optional caption","text":"one-line description of a fitting visual"}
 Return JSON exactly in this shape:
-{"blocks":[{"kind":"...","text":"...","items":["..."]}]}
+{"blocks":[{"kind":"...","text":"...","items":["..."],"rows":[["..."]],"caption":"..."}]}
 Rules: cover every section of the outline. Use concrete facts, numbers and structure suited to a formatted PDF report. JSON only.`;
 }
 
@@ -214,10 +218,27 @@ function normalizeBlock(b: unknown): Block | null {
     case 'bullet': case 'bullets': case 'list': case 'bulletlist': case 'listitem': kind = 'bullets'; break;
     case 'quote': case 'quotation': kind = 'quote'; break;
     case 'callout': case 'note': case 'highlight': case 'insight': case 'keyinsight': kind = 'callout'; break;
+    case 'table': kind = 'table'; break;
+    case 'image': case 'picture': case 'figure': case 'img': kind = 'image'; break;
     default: kind = 'paragraph';
   }
   const text = asString(r.text ?? r.content);
   const items = asStringArray(r.items);
+  const rowsRaw = Array.isArray(r.rows) ? r.rows : [];
+  const rows = rowsRaw
+    .map((row: unknown) => (Array.isArray(row) ? row.map(cell => asString(cell)) : []))
+    .filter(row => row.length > 0)
+    .slice(0, 40);
+  const url = asString(r.url ?? r.src);
+  const caption = asString(r.caption ?? r.alt);
+  if (kind === 'table' && rows.length > 0) {
+    return { id: uid(), kind, text: '', rows };
+  }
+  if (kind === 'image') {
+    const block: Block = { id: uid(), kind, text: '', url: url || text, caption: caption || undefined };
+    if (!block.url) return null;
+    return block;
+  }
   if (kind === 'bullets' && items.length === 0 && text) {
     return { id: uid(), kind, text: '', items: text.split(/\n+/).map(s => s.replace(/^[-•*]\s*/, '').trim()).filter(Boolean) };
   }
@@ -387,10 +408,10 @@ export function normalizeSheetContent(data: unknown, outlineHeaders: string[], r
     rows.push(Array.from({ length: colCount }, () => ''));
   }
 
+  const sheetName = asString(d.sheetName) || 'Sheet1';
+  const chart = normalizeChart(d.chart);
   return {
-    sheetName: asString(d.sheetName) || 'Sheet1',
-    headers,
-    rows,
+    sheets: [{ name: sheetName, headers, rows, ...(chart ? { chart } : {}) }],
   };
 }
 

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { db } from '@/lib/db';
+import { normalizeStoredContent } from '@/lib/validate';
+import { DocType } from '@/lib/types';
 
 export const runtime = 'nodejs';
 
@@ -10,6 +12,14 @@ export async function GET(_req: NextRequest, { params }: Params) {
     const { id } = await params;
     const doc = await db.document.findUnique({ where: { id } });
     if (!doc) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    let content: unknown;
+    try {
+      content = JSON.parse(doc.content);
+    } catch {
+      content = {};
+    }
+    // migrate legacy shapes (e.g. single-sheet workbooks) to the current models
+    content = normalizeStoredContent(doc.type as DocType, content);
     return NextResponse.json({
       id: doc.id,
       type: doc.type,
@@ -18,7 +28,7 @@ export async function GET(_req: NextRequest, { params }: Params) {
       audience: doc.audience,
       tone: doc.tone,
       language: doc.language,
-      content: JSON.parse(doc.content),
+      content,
       createdAt: doc.createdAt,
       updatedAt: doc.updatedAt,
     });
