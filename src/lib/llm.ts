@@ -23,6 +23,10 @@ export async function chatJSON(userPrompt: string, retries = 2): Promise<string>
       throw new Error('Empty response from model');
     } catch (err) {
       lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      // Client (4xx) errors are permanent — retrying cannot fix them and only
+      // delays the inevitable failure surface. Fail fast instead.
+      if (/\bstatus 4\d\d\b/i.test(msg)) break;
       if (attempt < retries) {
         await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
       }

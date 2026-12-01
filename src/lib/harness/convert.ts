@@ -4,6 +4,7 @@
 // generation pipeline uses, then validated like any generated document.
 
 import { chatJSON, extractJSON } from '../llm';
+import { compactImages } from './compact';
 import { fillSlideImages } from '../image-gen';
 import { PPTX_SKILL } from '../skills/pptx-skill';
 import { XLSX_SKILL } from '../skills/xlsx-skill';
@@ -45,11 +46,14 @@ export function buildConvertPrompt(
     sheet: 'One or two focused worksheets.',
   }[targetType];
 
+  // strip inline images (base64 data-URLs) — target images are generated separately
+  const { compact } = compactImages(sourceContent);
+
   return `Convert a ${sourceType.toUpperCase()} into a ${targetType.toUpperCase()}.
 
 SOURCE TITLE: ${sourceTitle}
 SOURCE CONTENT (JSON):
-${JSON.stringify(sourceContent)}
+${JSON.stringify(compact)}
 
 TARGET SCHEMA:
 ${TARGET_SCHEMAS[targetType]}
@@ -59,6 +63,7 @@ USER INSTRUCTION: ${instruction}
 Rules:
 - ${lengthHint}
 - Carry over the actual substance: names, numbers, lists, tables, headings. Do not invent new facts or precise statistics.
+- Inline images in the source appear as opaque refs like <<IMG_1>> — ignore them; the target document's images are produced separately.
 - JSON only — no markdown fences, no commentary.`;
 }
 

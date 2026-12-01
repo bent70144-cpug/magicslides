@@ -13,6 +13,9 @@ import { validateContent } from '../src/lib/validate';
 import { parseInline } from '../src/lib/richtext';
 import { classifyInstruction } from '../src/lib/harness/intent';
 import { registrySummary, SKILLS } from '../src/lib/skills/registry';
+import { compactImages, restoreImages } from '../src/lib/harness/compact';
+import { buildEditPrompt } from '../src/lib/harness/edit';
+import { buildConvertPrompt } from '../src/lib/harness/convert';
 
 // exporters (for round-trips)
 import { buildPptx } from '../src/lib/exports/pptx';
@@ -292,6 +295,61 @@ describe('validators', () => {
       sheets: [{ name: 'S', headers: ['A', 'B'], rows: [[1, 2], [3]] }],
     });
     expect(report.ok).toBe(false);
+  });
+});
+
+// ------------------------------------------------------------------
+// Prompt size guard: inline images never reach the model
+// ------------------------------------------------------------------
+
+describe('harness: prompt size guard (compact images)', () => {
+  const dataUrl = `data:image/jpeg;base64,${'A'.repeat(50000)}`;
+  const deck = {
+    theme: 'carbon',
+    slides: [
+      { layout: 'title', title: 'T' },
+      { layout: 'image-right', title: 'S', bullets: ['x'], image: { prompt: 'sun', dataUrl } },
+      { layout: 'closing', title: 'B' },
+    ],
+  };
+
+  test('compactImages strips data-URLs; restoreImages puts them back', () => {
+    const { compact, refs } = compactImages(deck);
+    const json = JSON.stringify(compact);
+    expect(json.length).toBeLessThan(500);
+    expect(json).toContain('<<IMG_1>>');
+    expect(refs['<<IMG_1>>']).toBe(dataUrl);
+    expect(JSON.stringify(compact).includes('data:image')).toBe(false);
+
+    const round = restoreImages(compact, refs) as typeof deck;
+    expect(round.slides[1].image.dataUrl).toBe(dataUrl);
+  });
+
+  test('restoreImages is a no-op without refs', () => {
+    const v = { a: '<<IMG_1>>', b: ['x'] };
+    expect(restoreImages(v, {})).toBe(v);
+  });
+
+  test('buildEditPrompt stays small for decks with big images', () => {
+    const prompt = buildEditPrompt('slides', 'Deck', deck, 'Make it more professional');
+    expect(prompt.length).toBeLessThan(6000);
+    expect(prompt).not.toContain('data:image');
+    expect(prompt).toContain('<<IMG_1>>');
+    expect(prompt).toContain('Copy them back EXACTLY');
+  });
+
+  test('buildConvertPrompt strips source images too', () => {
+    const prompt = buildConvertPrompt('slides', 'Deck', deck, 'doc', 'Convert this deck into a Word document');
+    expect(prompt.length).toBeLessThan(6000);
+    expect(prompt).not.toContain('data:image');
+    expect(prompt).toContain('<<IMG_1>>');
+  });
+
+  test('short http image URLs survive compacting untouched', () => {
+    const withUrl = { blocks: [{ kind: 'image', url: 'https://example.com/a.jpg' }] };
+    const { compact, refs } = compactImages(withUrl);
+    expect(refs).toEqual({});
+    expect((compact as typeof withUrl).blocks[0].url).toBe('https://example.com/a.jpg');
   });
 });
 

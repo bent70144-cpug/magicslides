@@ -5,6 +5,7 @@
 // IS the context.
 
 import { chatJSON, extractJSON } from '../llm';
+import { compactImages, restoreImages } from './compact';
 import { PPTX_SKILL } from '../skills/pptx-skill';
 import { XLSX_SKILL } from '../skills/xlsx-skill';
 import { DOCX_SKILL } from '../skills/docx-skill';
@@ -24,18 +25,21 @@ const SCHEMA_HINTS: Record<DocType, string> = {
 };
 
 export function buildEditPrompt(type: DocType, title: string, content: unknown, instruction: string, language?: string): string {
+  // inline images (base64 data-URLs) are replaced by opaque refs — see compact.ts
+  const { compact } = compactImages(content);
   return `You are the editing engine of a document studio. Edit the ${type.toUpperCase()} below by following the user's instruction precisely.
 
 ${SCHEMA_HINTS[type]}
 
 DOCUMENT TITLE: ${title}
 CURRENT CONTENT (JSON):
-${JSON.stringify(content)}
+${JSON.stringify(compact)}
 
 USER INSTRUCTION: ${instruction}
 
 Rules:
 - Apply ONLY the requested change; leave everything else exactly as it is.
+- Inline images appear as opaque references like <<IMG_1>>. Copy them back EXACTLY as-is, in the same fields — never drop, edit or expand them.
 - Never output commentary, markdown fences or explanations — only the JSON document.
 - Never invent precise statistics; use clearly plausible, round indicative numbers.
 - Keep the output language of the existing content${language ? ` (${language})` : ''} unless the instruction explicitly changes it.`;
@@ -123,14 +127,17 @@ export async function runEditWithRetry(
   let lastRaw: string | null = null;
   let lastError = '';
 
+  // keep base64 images out of the prompt; restore them into the result below
+  const { compact, refs } = compactImages(content);
+
   for (let attempt = 0; attempt < 3; attempt++) {
     const feedback = attempt === 0
       ? ''
       : `\nCORRECTION FEEDBACK from the previous attempt (fix these and output the full corrected JSON): ${lastError}`;
-    const prompt = buildEditPrompt(type, title, content, instruction + feedback, language);
+    const prompt = buildEditPrompt(type, title, compact, instruction + feedback, language);
     lastRaw = await chatJSON(prompt, attempt === 0 ? 1 : 0);
     const parsed = extractJSON(lastRaw);
-    const edited = normalizeEdited(type, parsed, content);
+    const edited = restoreImages(normalizeEdited(type, parsed, content), refs);
     const report = validateContent(type, edited);
     if (report.ok) return { content: edited, report, attempts: attempt + 1 };
     lastError = report.issues.filter(i => i.level === 'error').map(i => i.message).join('; ');
@@ -139,7 +146,7 @@ export async function runEditWithRetry(
 
   // last attempt's content even with warnings (never hard-crash the edit)
   const parsed = lastRaw ? extractJSON(lastRaw) : null;
-  const edited = parsed ? normalizeEdited(type, parsed, content) : content;
+  const edited = parsed ? restoreImages(normalizeEdited(type, parsed, content), refs) : content;
   const report = validateContent(type, edited);
   return { content: edited, report, attempts: 3 };
 }
