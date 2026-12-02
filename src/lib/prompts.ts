@@ -194,7 +194,15 @@ export function normalizeOutline(p: GenParams, data: unknown): Outline {
     };
   }
 
-  const sectionsRaw = Array.isArray(d.sections) ? d.sections : [];
+  const sectionsRaw = Array.isArray(d.sections)
+    ? d.sections
+    // salvage: a single section-shaped object at the top level (the parse fell
+    // back to an inner fragment of a broken response)
+    : d.heading !== undefined && d.sections === undefined
+      ? [d]
+      : d.sections && typeof d.sections === 'object'
+        ? [d.sections]
+        : [];
   const sections = sectionsRaw
     .map((s: Record<string, unknown>) => ({ heading: asString(s.heading), summary: asString(s.summary) }))
     .filter(s => s.heading.length > 0);
@@ -235,9 +243,11 @@ function normalizeBlock(b: unknown): Block | null {
     return { id: uid(), kind, text: '', rows };
   }
   if (kind === 'image') {
-    const block: Block = { id: uid(), kind, text: '', url: url || text, caption: caption || undefined };
-    if (!block.url) return null;
-    return block;
+    // only real http(s)/data URLs belong in url; a prose description stays in
+    // text — the exporters render it as a labeled image placeholder.
+    const realUrl = /^(https?:\/\/|data:)/i.test(url) ? url : '';
+    if (!realUrl && !text) return null;
+    return { id: uid(), kind, text: realUrl ? text : text || caption, url: realUrl || undefined, caption: caption || undefined };
   }
   if (kind === 'bullets' && items.length === 0 && text) {
     return { id: uid(), kind, text: '', items: text.split(/\n+/).map(s => s.replace(/^[-•*]\s*/, '').trim()).filter(Boolean) };
@@ -249,7 +259,15 @@ function normalizeBlock(b: unknown): Block | null {
 
 export function normalizeBlocks(data: unknown): Block[] {
   const d = (data ?? {}) as Record<string, unknown>;
-  const raw = Array.isArray(d.blocks) ? d.blocks : Array.isArray(data) ? data : [];
+  // salvage: a single block-shaped object at the top level (the parse fell
+  // back to an inner fragment of a truncated/corrupt response)
+  const raw = Array.isArray(d.blocks)
+    ? d.blocks
+    : Array.isArray(data)
+      ? data
+      : d.kind !== undefined && d.blocks === undefined
+        ? [d]
+        : [];
   const blocks = raw.map(normalizeBlock).filter((b): b is Block => b !== null);
   return blocks.slice(0, 80);
 }

@@ -78,7 +78,7 @@ export async function runConversion(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     const prompt = buildConvertPrompt(sourceType, sourceTitle, sourceContent, targetType, instruction);
-    lastRaw = await chatJSON(prompt, attempt === 0 ? 1 : 0);
+    lastRaw = await chatJSON(prompt, 2);
     const parsed = extractJSON(lastRaw);
     const content = normalizeConverted(targetType, parsed, sourceTitle);
     const report = validateContent(targetType, content);

@@ -16,12 +16,14 @@ import { registrySummary, SKILLS } from '../src/lib/skills/registry';
 import { compactImages, restoreImages } from '../src/lib/harness/compact';
 import { buildEditPrompt } from '../src/lib/harness/edit';
 import { buildConvertPrompt } from '../src/lib/harness/convert';
+import { normalizeBlocks } from '../src/lib/prompts';
 
 // exporters (for round-trips)
 import { buildPptx } from '../src/lib/exports/pptx';
 import { buildDocx } from '../src/lib/exports/docx';
 import { buildXlsx } from '../src/lib/exports/xlsx';
 import { buildPdf } from '../src/lib/exports/pdf';
+import { extractJSON, looksDegenerate } from '../src/lib/llm';
 
 // importers
 import { PPTX_SKILL } from '../src/lib/skills/pptx-skill';
@@ -350,6 +352,140 @@ describe('harness: prompt size guard (compact images)', () => {
     const { compact, refs } = compactImages(withUrl);
     expect(refs).toEqual({});
     expect((compact as typeof withUrl).blocks[0].url).toBe('https://example.com/a.jpg');
+  });
+});
+
+// ------------------------------------------------------------------
+// extractJSON: truncated model output repair
+// ------------------------------------------------------------------
+
+describe('llm: extractJSON truncation repair', () => {
+  test('cut mid-string recovers the outer document', () => {
+    const truncated = '```json\n{"blocks":[{"kind":"heading1","text":"Office Safety"},{"kind":"paragraph","text":"Office safety is a crit';
+    const parsed = extractJSON(truncated) as { blocks: { kind: string; text: string }[] };
+    expect(Array.isArray(parsed.blocks)).toBe(true);
+    expect(parsed.blocks.length).toBe(2);
+    expect(parsed.blocks[0].kind).toBe('heading1');
+    expect(parsed.blocks[0].text).toBe('Office Safety');
+    expect(typeof parsed.blocks[1].text).toBe('string');
+    expect((parsed.blocks[1].text as string).length).toBeGreaterThan(0);
+  });
+
+  test('cut after a dangling comma drops the comma', () => {
+    const parsed = extractJSON('{"slides":[{"layout":"title","title":"T"},') as { slides: unknown[] };
+    expect(parsed.slides.length).toBe(1);
+  });
+
+  test('cut after "key": gets a null value', () => {
+    const parsed = extractJSON('{"title":"Deck","subtitle":') as { title: string; subtitle: unknown };
+    expect(parsed.title).toBe('Deck');
+    expect(parsed.subtitle).toBeNull();
+  });
+
+  test('cut mid-key drops the dangling key', () => {
+    const parsed = extractJSON('{"a":1,"b":2,"lo') as Record<string, unknown>;
+    expect(parsed.a).toBe(1);
+    expect(parsed.b).toBe(2);
+  });
+
+  test('complete JSON still parses directly (no repair interference)', () => {
+    const parsed = extractJSON('{"blocks":[{"kind":"paragraph","text":"hi"}]}') as { blocks: unknown[] };
+    expect(parsed.blocks.length).toBe(1);
+  });
+
+  test('prose-wrapped complete JSON parses via the balanced scan', () => {
+    const parsed = extractJSON('Here is your document: {"title":"T"} hope it helps') as { title: string };
+    expect(parsed.title).toBe('T');
+  });
+
+  test('nested arrays close correctly when cut deep', () => {
+    const truncated = '{"sheets":[{"name":"Data","headers":["A","B"],"rows":[[1,2],[3,4],[5';
+    const parsed = extractJSON(truncated) as { sheets: { rows: number[][] }[] };
+    expect(parsed.sheets.length).toBe(1);
+    expect(parsed.sheets[0].rows.length).toBeGreaterThanOrEqual(2);
+    expect(parsed.sheets[0].rows[0]).toEqual([1, 2]);
+  });
+
+  test('stray duplicate closers are dropped, outer document survives', () => {
+    const malformed = '```json\n{"blocks":[{"kind":"heading1","text":"T"},{"kind":"paragraph","text":"body"}}}]}\n```';
+    const parsed = extractJSON(malformed) as { blocks: unknown[] };
+    expect(parsed.blocks.length).toBe(2);
+  });
+
+  test('skipped comma between array elements is inserted', () => {
+    const malformed = '{"blocks":[{"kind":"paragraph""text":"a"}{"kind":"paragraph""text":"b"}]}';
+    const parsed = extractJSON(malformed) as { blocks: { text: string }[] };
+    expect(Array.isArray(parsed.blocks)).toBe(true);
+    expect(parsed.blocks.length).toBe(2);
+  });
+
+  test('trailing prose and fence after complete JSON are dropped', () => {
+    const raw = '```json\n{"blocks":[{"kind":"paragraph","text":"x"}]}\n```\nHope this helps!';
+    const parsed = extractJSON(raw) as { blocks: unknown[] };
+    expect(parsed.blocks.length).toBe(1);
+  });
+
+  test('fence without closer still parses (truncation inside fence)', () => {
+    const raw = '```json\n{"blocks":[{"kind":"paragraph","text":"partial';
+    const parsed = extractJSON(raw) as { blocks: unknown[] };
+    expect(parsed.blocks.length).toBe(1);
+  });
+});
+
+// ------------------------------------------------------------------
+// Image block normalization (doc/pdf blocks)
+// ------------------------------------------------------------------
+
+describe('normalizeBlocks: image urls', () => {
+  test('prose description stays in text, never becomes the url', () => {
+    const blocks = normalizeBlocks({ blocks: [
+      { kind: 'image', text: 'a photo of a sunset over the mountains' },
+    ] });
+    expect(blocks.length).toBe(1);
+    expect(blocks[0].url).toBeUndefined();
+    expect(blocks[0].text).toContain('sunset');
+    // and it must pass validation (no "image url must be" error)
+    const report = validateContent('doc', { title: 'T', blocks });
+    expect(report.issues.some(i => i.message.includes('image url'))).toBe(false);
+  });
+
+  test('real http urls are kept', () => {
+    const blocks = normalizeBlocks({ blocks: [
+      { kind: 'image', url: 'https://example.com/a.jpg', caption: 'diagram' },
+    ] });
+    expect(blocks[0].url).toBe('https://example.com/a.jpg');
+    expect(blocks[0].caption).toBe('diagram');
+  });
+
+  test('image with neither url nor text is dropped', () => {
+    const blocks = normalizeBlocks({ blocks: [{ kind: 'image' }] });
+    expect(blocks.length).toBe(0);
+  });
+
+  test('single block-shaped object is salvaged into a blocks array', () => {
+    const blocks = normalizeBlocks({ kind: 'paragraph', text: 'salvaged fragment' });
+    expect(blocks.length).toBe(1);
+    expect(blocks[0].text).toBe('salvaged fragment');
+    expect(blocks[0].kind).toBe('paragraph');
+  });
+});
+
+// ------------------------------------------------------------------
+// Repetition-loop detection (chatJSON re-rolls on degenerate output)
+// ------------------------------------------------------------------
+
+describe('llm: repetition-loop detection', () => {
+  test('repeated chunk outputs are detected as degenerate', () => {
+    expect(looksDegenerate('"summary","summary","summary","summary","summary","summary","summary",')).toBe(true);
+    expect(looksDegenerate('{"heading","summary":"Safety committee safety recognition program enhancement plan"},{"heading","summary":"Safety committee safety recognition program enhancement plan"},{"heading","summary":"Safety committee safety recognition program enhancement plan"},{"heading","summary":"Safety committee safety recognition program enhancement plan"},{"heading","summary":"Safety committee safety recognition program enhancement plan"},{"heading","summary":"Safety committee safety recognition program enhancement plan"},')).toBe(true);
+    expect(looksDegenerate('aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa aaaaaaa')).toBe(true);
+  });
+
+  test('healthy documents are not flagged', () => {
+    expect(looksDegenerate('{"blocks":[{"kind":"paragraph","text":"first unique thought"},{"kind":"paragraph","text":"second different thought"},{"kind":"paragraph","text":"third separate idea"}]}')).toBe(false);
+    expect(looksDegenerate('A short but perfectly normal response with varied words throughout the sentence.')).toBe(false);
+    const bullets = JSON.stringify({ items: ['Safety first', 'Report hazards', 'Stay alert', 'Know exits', 'First aid', 'Stay calm'] });
+    expect(looksDegenerate(bullets)).toBe(false);
   });
 });
 

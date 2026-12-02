@@ -15,7 +15,7 @@ import { chatJSON, extractJSON } from '../llm';
 import { buildContentPrompt, normalizeDocContent, normalizeOutline, normalizePdfContent, normalizeSheetContent, normalizeSlidesContent } from '../prompts';
 import { fillSlideImages } from '../image-gen';
 import {
-  DocType, GenParams, Outline, SlidesContent, SlidesOutline, StoredDoc,
+  DocContent, DocType, GenParams, Outline, PdfContent, SheetContent, SlidesContent, SlidesOutline, StoredDoc,
   isDocType,
 } from '../types';
 import { validateContent } from '../validate';
@@ -62,7 +62,7 @@ export async function generateDocument(params: GenParams, outlineInput: unknown)
       let slidesContent: SlidesContent | undefined;
       for (let attempt = 0; attempt < 3 && !slidesContent; attempt++) {
         try {
-          const attemptRaw = await chatJSON(buildContentPrompt(params, outline), attempt === 0 ? 2 : 0);
+          const attemptRaw = await chatJSON(buildContentPrompt(params, outline), 2);
           const normalized = normalizeSlidesContent(extractJSON(attemptRaw), outline.title);
           if (normalized.slides.length >= minExpected) {
             slidesContent = normalized;
@@ -80,20 +80,50 @@ export async function generateDocument(params: GenParams, outlineInput: unknown)
       break;
     }
     default: {
-      const raw = await chatJSON(buildContentPrompt(params, outline));
-      const data = extractJSON(raw);
-      switch (params.type) {
-        case 'sheet':
-          content = normalizeSheetContent(data, (outline as { headers?: string[] }).headers ?? [], (outline as { rowCount?: number }).rowCount ?? 8);
-          break;
-        case 'doc':
-          content = normalizeDocContent({ ...((data ?? {}) as object), title: (outline as { title: string }).title }, outline.title);
-          break;
-        case 'pdf':
-          content = normalizePdfContent({ ...((data ?? {}) as object), title: (outline as { title: string }).title, subtitle: (outline as { subtitle?: string }).subtitle }, outline.title, (outline as { subtitle?: string }).subtitle ?? '');
-          break;
+      // Retry degenerate outputs (e.g. 0 blocks after a truncated model
+      // response) — same policy the slides branch applies.
+      const degenerate = (c: unknown): boolean => {
+        if (params.type === 'doc') return ((c as DocContent)?.blocks?.length ?? 0) === 0;
+        if (params.type === 'pdf') return ((c as PdfContent)?.blocks?.length ?? 0) === 0;
+        if (params.type === 'sheet') {
+          const sheets = (c as SheetContent)?.sheets;
+          return !sheets?.length || sheets.every(s => !s.rows.length && !s.headers.length);
+        }
+        return false;
+      };
+
+      for (let attempt = 0; attempt < 3 && (content === undefined || degenerate(content)); attempt++) {
+        try {
+          const raw = await chatJSON(buildContentPrompt(params, outline), 2);
+          const data = extractJSON(raw);
+          switch (params.type) {
+            case 'sheet':
+              content = normalizeSheetContent(data, (outline as { headers?: string[] }).headers ?? [], (outline as { rowCount?: number }).rowCount ?? 8);
+              break;
+            case 'doc':
+              content = normalizeDocContent({ ...((data ?? {}) as object), title: (outline as { title: string }).title }, outline.title);
+              break;
+            case 'pdf':
+              content = normalizePdfContent({ ...((data ?? {}) as object), title: (outline as { title: string }).title, subtitle: (outline as { subtitle?: string }).subtitle }, outline.title, (outline as { subtitle?: string }).subtitle ?? '');
+              break;
+          }
+          if (degenerate(content)) {
+            console.error(`[harness/generate] ${params.type} attempt ${attempt + 1}: degenerate content (empty blocks/rows), retrying`);
+            console.error(`[harness/generate] raw head (${raw.length} chars): ${raw.slice(0, 400).replace(/\s+/g, ' ')}`);
+          }
+        } catch (err) {
+          console.error(`[harness/generate] ${params.type} attempt ${attempt + 1} failed`, err);
+        }
       }
+      // loop exit leaves the last (possibly still degenerate) content —
+      // validation below surfaces the issue to the caller
     }
+  }
+
+  // every LLM attempt failed (e.g. rate-limited) — fail cleanly instead of
+  // writing undefined content into the database
+  if (content === undefined) {
+    throw new Error('AI generation failed after retries — the model service may be busy. Please try again.');
   }
 
   const report = validateContent(params.type, content);

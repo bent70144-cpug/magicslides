@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { chatJSON, extractJSON } from '@/lib/llm';
 import { buildOutlinePrompt, normalizeOutline } from '@/lib/prompts';
-import { GenParams, isDocType } from '@/lib/types';
+import { GenParams, Outline, SlidesOutline, isDocType } from '@/lib/types';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -35,13 +35,28 @@ export async function POST(req: NextRequest) {
       extra: parsed.data.extra || undefined,
     };
 
-    const raw = await chatJSON(buildOutlinePrompt(params));
-    const data = extractJSON(raw);
-    const outline = normalizeOutline(params, data);
+    // Retry degenerate outlines (empty sections / single slide fallback) so
+    // the content generation never starts from a starved plan.
+    const degenerate = (o: Outline): boolean => {
+      if (params.type === 'slides') return (o as SlidesOutline).slides.length < 2;
+      if (params.type === 'sheet') return ((o as { headers?: string[] }).headers ?? []).length < 2;
+      return ((o as { sections?: unknown[] }).sections ?? []).length < 2;
+    };
+
+    let outline: Outline;
+    let lastRawHead = '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const raw = await chatJSON(buildOutlinePrompt(params), 2);
+      lastRawHead = raw.slice(0, 300).replace(/\s+/g, ' ');
+      outline = normalizeOutline(params, extractJSON(raw));
+      if (!degenerate(outline)) break;
+      console.error(`[generate/outline] attempt ${attempt + 1}: degenerate outline (${JSON.stringify(outline).slice(0, 200)}), retrying. raw head: ${lastRawHead}`);
+    }
 
     return NextResponse.json({ outline });
   } catch (err) {
     console.error('[generate/outline]', err);
-    return NextResponse.json({ error: 'Could not generate the outline. Please try again.' }, { status: 500 });
+    const message = err instanceof Error && err.message ? err.message : 'Could not generate the outline. Please try again.';
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

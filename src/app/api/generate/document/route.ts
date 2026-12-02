@@ -56,6 +56,7 @@ export async function POST(req: NextRequest) {
     });
   } catch (err) {
     console.error('[generate/document]', err);
-    return NextResponse.json({ error: 'Could not generate the document. Please try again.' }, { status: 500 });
+    const message = err instanceof Error && err.message ? err.message : 'Could not generate the document. Please try again.';
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }

@@ -135,7 +135,7 @@ export async function runEditWithRetry(
       ? ''
       : `\nCORRECTION FEEDBACK from the previous attempt (fix these and output the full corrected JSON): ${lastError}`;
     const prompt = buildEditPrompt(type, title, compact, instruction + feedback, language);
-    lastRaw = await chatJSON(prompt, attempt === 0 ? 1 : 0);
+    lastRaw = await chatJSON(prompt, 2);
     const parsed = extractJSON(lastRaw);
     const edited = restoreImages(normalizeEdited(type, parsed, content), refs);
     const report = validateContent(type, edited);
