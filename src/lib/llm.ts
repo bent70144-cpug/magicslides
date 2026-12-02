@@ -1,47 +1,141 @@
-import ZAI from 'z-ai-web-dev-sdk';
+import fs from 'fs/promises';
+import path from 'path';
+import os from 'os';
 
-// Server-side only helper around z-ai-web-dev-sdk chat completions.
+// Server-side helper for ZAI chat completions.
+//
+// Implemented as a direct fetch instead of z-ai-web-dev-sdk so the response's
+// rate-limit headers are visible. The gateway distinguishes two very different
+// 429 situations, and treating them alike made the app unusable:
+//
+//   1. x-ratelimit-remaining-daily === 0  → the chat's whole daily request
+//      budget (300/day) is exhausted. Retrying cannot help — it only burns
+//      user-level quota and makes the user wait ~40s per attempt for a
+//      guaranteed failure. Surface a clear message instantly instead.
+//   2. QPS / 10-minute window throttling   → transient; short backoff and
+//      retry actually succeeds.
+//
+// The request shape mirrors the SDK exactly: same config search order
+// (./.z-ai-config, ~/.z-ai-config, /etc/.z-ai-config), same headers
+// (Authorization Bearer <apiKey>, X-Token, X-Chat-Id, X-User-Id, X-Z-AI-From).
 
 const SYSTEM = 'You are a precise document-generation engine. You always respond with valid JSON only — no markdown fences, no commentary, no text before or after the JSON.';
+
+interface ZaiConfig {
+  baseUrl: string;
+  apiKey: string;
+  chatId?: string;
+  userId?: string;
+  token?: string;
+}
+
+// Read fresh on EVERY call: the platform rotates the token in /etc/.z-ai-config
+// between turns — caching it would reintroduce the 401 "missing X-Token" failures.
+async function loadZaiConfig(): Promise<ZaiConfig> {
+  const candidates = [
+    path.join(process.cwd(), '.z-ai-config'),
+    path.join(os.homedir(), '.z-ai-config'),
+    '/etc/.z-ai-config',
+  ];
+  for (const p of candidates) {
+    try {
+      const cfg = JSON.parse(await fs.readFile(p, 'utf-8'));
+      if (cfg.baseUrl && cfg.apiKey) return cfg as ZaiConfig;
+    } catch {
+      // missing or invalid — try next location
+    }
+  }
+  throw new Error('AI service configuration is unavailable (.z-ai-config not found) — generation is disabled until the environment provides it. Editing, export and the library still work.');
+}
+
+export class QuotaExhaustedError extends Error {
+  constructor() {
+    super(
+      'The daily AI generation quota for this chat is used up (300-request limit reached). ' +
+      'Generation resumes automatically when the quota resets — meanwhile editing, export and your library keep working.',
+    );
+    this.name = 'QuotaExhaustedError';
+  }
+}
+
+interface ChatResult {
+  content: string;
+}
+
+async function chatCompletion(userPrompt: string): Promise<ChatResult> {
+  const cfg = await loadZaiConfig();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${cfg.apiKey}`,
+    'X-Z-AI-From': 'Z',
+  };
+  if (cfg.chatId) headers['X-Chat-Id'] = cfg.chatId;
+  if (cfg.userId) headers['X-User-Id'] = cfg.userId;
+  if (cfg.token) headers['X-Token'] = cfg.token;
+
+  const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      messages: [
+        { role: 'assistant', content: SYSTEM },
+        { role: 'user', content: userPrompt },
+      ],
+      thinking: { type: 'disabled' },
+    }),
+    signal: AbortSignal.timeout(180_000),
+  });
+
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    const daily = res.headers.get('x-ratelimit-remaining-daily');
+
+    if (res.status === 429 && daily === '0') {
+      // The gateway explicitly reports the daily budget as exhausted:
+      // retrying is futile (it also burns user-level quota). Fail instantly.
+      throw new QuotaExhaustedError();
+    }
+    if (res.status === 429) {
+      // QPS / 10-min window / header-less throttle — transient.
+      throw new Error('AI service is rate limited (transient) — retrying');
+    }
+    throw new Error(`AI service request failed (${res.status}): ${bodyText.slice(0, 160)}`);
+  }
+
+  const data = (await res.json().catch(() => null)) as
+    | { choices?: { message?: { content?: string } }[] }
+    | null;
+  const content = data?.choices?.[0]?.message?.content ?? '';
+  return { content };
+}
 
 export async function chatJSON(userPrompt: string, retries = 2): Promise<string> {
   let lastError: unknown = null;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const zai = await ZAI.create();
-      const completion = await zai.chat.completions.create({
-        messages: [
-          { role: 'assistant', content: SYSTEM },
-          { role: 'user', content: userPrompt },
-        ],
-        thinking: { type: 'disabled' },
-      });
-
-      const raw = completion.choices[0]?.message?.content ?? '';
-      if (raw.trim().length > 0 && !looksDegenerate(raw)) return raw;
-      if (looksDegenerate(raw)) throw new Error('Degenerate model output (repetition loop)');
+      const { content } = await chatCompletion(userPrompt);
+      if (content.trim().length > 0 && !looksDegenerate(content)) return content;
+      if (looksDegenerate(content)) throw new Error('Degenerate model output (repetition loop)');
       throw new Error('Empty response from model');
     } catch (err) {
       lastError = err;
+      if (err instanceof QuotaExhaustedError) throw err; // hard stop — no retry
       const msg = err instanceof Error ? err.message : String(err);
-      // 429 = rate limited: transient — back off long enough to ride out the
-      // limiter window (10s, then 30s within one call).
-      if (/\bstatus 429\b|\btoo many requests\b/i.test(msg)) {
-        if (attempt < retries) {
-          await new Promise(r => setTimeout(r, 10000 + attempt * 20000));
-        }
-        continue;
-      }
-      // Other client (4xx) errors are permanent — retrying cannot fix them
-      // and only delays the inevitable failure surface. Fail fast instead.
-      if (/\bstatus 4\d\d\b/i.test(msg)) break;
+      // Transient rate limit / 5xx / network: back off briefly and re-roll.
       if (attempt < retries) {
-        await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+        const waitMs = /rate limited|status 5\d\d|fetch failed|timeout/i.test(msg) ? 3000 * (attempt + 1) : 800 * (attempt + 1);
+        await new Promise(r => setTimeout(r, waitMs));
       }
     }
   }
 
+  // All retries burned on a transient throttle — the user should retry later,
+  // not see a raw gateway error.
+  const transient = lastError instanceof Error && /rate limited/i.test(lastError.message);
+  if (transient) {
+    throw new Error('The AI service is busy right now (rate limited). Please try again in a few minutes.');
+  }
   throw lastError instanceof Error ? lastError : new Error('AI generation failed');
 }
 

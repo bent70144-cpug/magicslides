@@ -1,7 +1,7 @@
 // Round-trip + unit tests for the document skills, harness, formula engine,
 // validators and exporters. Run with: bun test tests/app.test.ts
 
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test, beforeAll, afterAll } from 'bun:test';
 
 // formula engine
 import {
@@ -23,7 +23,10 @@ import { buildPptx } from '../src/lib/exports/pptx';
 import { buildDocx } from '../src/lib/exports/docx';
 import { buildXlsx } from '../src/lib/exports/xlsx';
 import { buildPdf } from '../src/lib/exports/pdf';
-import { extractJSON, looksDegenerate } from '../src/lib/llm';
+import { extractJSON, looksDegenerate, chatJSON, QuotaExhaustedError } from '../src/lib/llm';
+
+import fs from 'fs';
+import path from 'path';
 
 // importers
 import { PPTX_SKILL } from '../src/lib/skills/pptx-skill';
@@ -473,6 +476,92 @@ describe('normalizeBlocks: image urls', () => {
 // ------------------------------------------------------------------
 // Repetition-loop detection (chatJSON re-rolls on degenerate output)
 // ------------------------------------------------------------------
+
+// chatJSON via stubbed fetch: validates the raw-fetch ZAI client's request
+// shape, success parsing and 429 classification without touching the network.
+describe('llm: chatJSON client (stubbed fetch)', () => {
+  const realFetch = globalThis.fetch;
+  const realCwd = process.cwd();
+  let tmp = '';
+
+  beforeAll(() => {
+    tmp = fs.mkdtempSync('/tmp/zai-cfg-');
+    fs.writeFileSync(
+      path.join(tmp, '.z-ai-config'),
+      JSON.stringify({ baseUrl: 'http://stubbed.local/v1', apiKey: 'test-key', chatId: 'chat-x', userId: 'user-x', token: 'tok-x' }),
+    );
+  });
+  afterAll(() => {
+    globalThis.fetch = realFetch;
+    process.chdir(realCwd);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const stubFetch = (impl: (url: string, init: RequestInit) => Promise<Response>) => {
+    (globalThis as { fetch: unknown }).fetch = impl as typeof fetch;
+  };
+
+  test('success path: SDK-parity request shape and content passthrough', async () => {
+    process.chdir(tmp);
+    let calls = 0;
+    stubFetch(async (url: string, init: RequestInit) => {
+      calls++;
+      expect(url).toBe('http://stubbed.local/v1/chat/completions');
+      const headers = init.headers as Record<string, string>;
+      expect(headers['Authorization']).toBe('Bearer test-key');
+      expect(headers['X-Token']).toBe('tok-x');
+      expect(headers['X-Chat-Id']).toBe('chat-x');
+      expect(headers['X-User-Id']).toBe('user-x');
+      const body = JSON.parse(String(init.body));
+      expect(body.thinking).toEqual({ type: 'disabled' });
+      expect(body.messages).toHaveLength(2);
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{"a":1}' } }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    const out = await chatJSON('hello');
+    expect(out).toBe('{"a":1}');
+    expect(calls).toBe(1);
+  });
+
+  test('hard quota 429 (remaining-daily 0) fails immediately, no retries', async () => {
+    process.chdir(tmp);
+    let calls = 0;
+    stubFetch(async () => {
+      calls++;
+      return new Response('{"error":"Too many requests"}', {
+        status: 429,
+        headers: { 'x-ratelimit-remaining-daily': '0' },
+      });
+    });
+    let err: unknown;
+    try {
+      await chatJSON('hello');
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(QuotaExhaustedError);
+    expect((err as Error).message).toContain('quota');
+    expect(calls).toBe(1); // single attempt — no hopeless retry storm
+  });
+
+  test('transient 429 (daily budget intact) surfaces a clean busy message', async () => {
+    process.chdir(tmp);
+    stubFetch(async () =>
+      new Response('{"error":"Too many requests"}', {
+        status: 429,
+        headers: { 'x-ratelimit-remaining-daily': '299' },
+      }));
+    let err: unknown;
+    try {
+      await chatJSON('hello', 0);
+    } catch (e) {
+      err = e;
+    }
+    expect((err as Error).message).toContain('busy');
+  });
+});
 
 describe('llm: repetition-loop detection', () => {
   test('repeated chunk outputs are detected as degenerate', () => {
