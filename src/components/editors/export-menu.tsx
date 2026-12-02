@@ -14,7 +14,7 @@ export function ExportMenu({ type, title, content }: { type: DocType; title: str
   const [busy, setBusy] = useState<string | null>(null);
 
   const options: { format: 'pptx' | 'docx' | 'xlsx' | 'pdf'; label: string }[] = ({
-    slides: [{ format: 'pptx', label: 'PowerPoint (.pptx)' }],
+    slides: [{ format: 'pptx', label: 'PowerPoint (.pptx)' }, { format: 'pdf', label: 'PDF (.pdf)' }],
     doc: [{ format: 'docx', label: 'Word (.docx)' }, { format: 'pdf', label: 'PDF (.pdf)' }],
     sheet: [{ format: 'xlsx', label: 'Excel (.xlsx)' }],
     pdf: [{ format: 'pdf', label: 'PDF (.pdf)' }],

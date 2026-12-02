@@ -4,6 +4,7 @@ import { buildPptx } from '@/lib/exports/pptx';
 import { buildDocx } from '@/lib/exports/docx';
 import { buildXlsx } from '@/lib/exports/xlsx';
 import { buildPdf } from '@/lib/exports/pdf';
+import { buildSlidesPdf } from '@/lib/exports/slides-pdf';
 import { DocContent, DocType, PdfContent, SheetContent, SlidesContent, isDocType, migrateSheetContent } from '@/lib/types';
 import { validateContent } from '@/lib/validate';
 
@@ -63,8 +64,13 @@ export async function POST(req: NextRequest) {
         buf = await buildXlsx(migrateSheetContent(content) as SheetContent);
         break;
       case 'pdf': {
-        const c = content as PdfContent;
-        buf = await buildPdf(title, { ...c, title });
+        // decks export to a themed 16:9 PDF; doc blocks use the A4 report builder
+        if (docType === 'slides') {
+          buf = await buildSlidesPdf(title, content as SlidesContent);
+        } else {
+          const c = content as PdfContent;
+          buf = await buildPdf(title, { ...c, title });
+        }
         break;
       }
     }

@@ -162,6 +162,22 @@ for fmt, t, c in EXPORTS:
             f.write(raw)
         paths[fmt] = p
 
+# 5b. deck -> themed 16:9 PDF ---------------------------------------------
+section("deck to PDF export (slides-pdf)")
+st, h, raw = req("POST", "/api/export", {"format": "pdf", "title": "E2E Deck", "docType": "slides", "content": SLIDES})
+good = st == 200 and isinstance(raw, (bytes, bytearray)) and bytes(raw[:5]) == b"%PDF-" and len(raw) > 1500
+pages = raw.count(b"/Page") - raw.count(b"/Pages") if good else 0  # /Type /Page minus the /Pages tree node
+check("export slides->pdf themed deck", good and pages == 3, f"{st} pages={pages} len={len(raw) if good else 'json'}")
+if good:
+    with open(os.path.join(OUT, "e2e-deck.pdf"), "wb") as f:
+        f.write(raw)
+
+# 5c. credits ledger -------------------------------------------------------
+section("credits ledger")
+st, _, j = req("GET", "/api/credits")
+ok = st == 200 and isinstance(j, dict) and j.get("plan") == "Free" and isinstance(j.get("remaining"), int) and j.get("limit") == 30
+check("credits summary", ok, f"{st} {j}")
+
 # 6. import round-trips ---------------------------------------------------
 section("import (upload exported files back)")
 for fmt, expect_type in (("pptx", "slides"), ("docx", "doc"), ("xlsx", "sheet"), ("pdf", "pdf")):

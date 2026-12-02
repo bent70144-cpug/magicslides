@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { generateDocument } from '@/lib/harness';
 import { GenParams, isDocType } from '@/lib/types';
+import { PLAN_MONTHLY, refundCredit, reserveCredit } from '@/lib/credits';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -29,6 +30,17 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Invalid request', details: parsed.error.flatten().fieldErrors }, { status: 400 });
     }
 
+    // Reserve a presentation credit first; the whole generation is one
+    // synchronous request, so a failed generation refunds the reserve.
+    const reason = `${parsed.data.type}: ${parsed.data.prompt.slice(0, 60)}`;
+    const reserved = await reserveCredit(reason);
+    if (!reserved) {
+      return NextResponse.json(
+        { error: `You have used all ${PLAN_MONTHLY} free presentations this month. Generation resumes on the 1st — your saved documents, editing and exports keep working.`, code: 'credits_exhausted' },
+        { status: 402 },
+      );
+    }
+
     const params: GenParams = {
       type: parsed.data.type as GenParams['type'],
       prompt: parsed.data.prompt,
@@ -40,7 +52,13 @@ export async function POST(req: NextRequest) {
     };
 
     // The outline is re-normalized inside the harness (it may have been edited)
-    const doc = await generateDocument(params, parsed.data.outline);
+    let doc;
+    try {
+      doc = await generateDocument(params, parsed.data.outline);
+    } catch (err) {
+      await refundCredit(reason).catch(() => {});
+      throw err;
+    }
 
     return NextResponse.json({
       id: doc.id,

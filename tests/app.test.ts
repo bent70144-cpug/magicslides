@@ -23,6 +23,8 @@ import { buildPptx } from '../src/lib/exports/pptx';
 import { buildDocx } from '../src/lib/exports/docx';
 import { buildXlsx } from '../src/lib/exports/xlsx';
 import { buildPdf } from '../src/lib/exports/pdf';
+import { buildSlidesPdf } from '../src/lib/exports/slides-pdf';
+import { summarizeEntries } from '../src/lib/credits';
 import { extractJSON, looksDegenerate, chatJSON, QuotaExhaustedError } from '../src/lib/llm';
 
 import fs from 'fs';
@@ -713,5 +715,99 @@ describe('export upgrades', () => {
       ],
     });
     expect(buf.length).toBeGreaterThan(3000);
+  });
+});
+
+// ------------------------------------------------------------------
+// Deck → PDF export (slides-pdf.ts): every layout on themed 16:9 pages
+// ------------------------------------------------------------------
+
+describe('slides-pdf deck export', () => {
+  const TINY_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+    'base64',
+  ).toString('base64');
+
+  const ALL_LAYOUTS = [
+    { layout: 'title', title: 'Deck Title', subtitle: 'Subtitle line' },
+    { layout: 'section', title: 'Chapter' },
+    { layout: 'bullets', title: 'Bullets', bullets: ['One', 'Two', 'Three'] },
+    { layout: 'two-column', title: 'Two columns', bullets: ['A'], bullets2: ['B'] },
+    { layout: 'stats', title: 'Stats', stats: [{ value: '42%', label: 'Margin' }, { value: '2x', label: 'Speed' }] },
+    { layout: 'chart', title: 'Chart', chart: { kind: 'bar', data: [{ label: 'Q1', value: 1 }, { label: 'Q2', value: 2 }] } },
+    { layout: 'chart', title: 'Pie', chart: { kind: 'pie', data: [{ label: 'A', value: 3 }, { label: 'B', value: 1 }] } },
+    { layout: 'chart', title: 'Line', chart: { kind: 'line', data: [{ label: 'Jan', value: 2 }, { label: 'Feb', value: 5 }] } },
+    { layout: 'diagram', title: 'Flow', diagram: { kind: 'flow', nodes: ['A', 'B', 'C'] } },
+    { layout: 'diagram', title: 'Steps', diagram: { kind: 'steps', nodes: ['One', 'Two'] } },
+    { layout: 'diagram', title: 'Timeline', diagram: { kind: 'timeline', nodes: ['2023', '2024'] } },
+    { layout: 'diagram', title: 'Pyramid', diagram: { kind: 'pyramid', nodes: ['Top', 'Base'] } },
+    { layout: 'diagram', title: 'Funnel', diagram: { kind: 'funnel', nodes: ['Wide', 'Narrow'] } },
+    { layout: 'diagram', title: 'Cycle', diagram: { kind: 'cycle', nodes: ['Plan', 'Do', 'Check'] } },
+    { layout: 'image-right', title: 'Image right', bullets: ['p'], image: { prompt: 'x', dataUrl: `data:image/png;base64,${TINY_PNG}` } },
+    { layout: 'image-left', title: 'Image left', bullets: ['p'], image: { prompt: 'placeholder' } },
+    { layout: 'quote', title: 'Quote', quote: { text: 'Ship it.', author: 'Anon' } },
+    { layout: 'closing', title: 'Thanks', subtitle: 'End' },
+  ];
+
+  test('one themed 16:9 page per slide, real PDF bytes, importable text', async () => {
+    const buf = await buildSlidesPdf('Export Test Deck', {
+      theme: 'forest',
+      slides: ALL_LAYOUTS,
+    } as never);
+    expect(buf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
+    expect(buf.length).toBeGreaterThan(4000);
+    const s = buf.toString('latin1');
+    const pages = (s.match(/\/Type[\s]*\/Page[^s]/g) ?? []).length;
+    expect(pages).toBe(ALL_LAYOUTS.length);
+    expect(/MediaBox\s*\[\s*0\s*0\s*960\s*540/.test(s)).toBe(true);
+    // text survives for downstream import/inspection
+    const { content: parsed } = PDF_SKILL.importPdf(buf);
+    expect(parsed.blocks.length).toBeGreaterThan(5);
+  });
+
+  test('each theme renders distinct page backgrounds', async () => {
+    for (const theme of ['carbon', 'ivory', 'sandstone']) {
+      const buf = await buildSlidesPdf('T', {
+        theme,
+        slides: [{ layout: 'title', title: 'T', subtitle: 's' }, { layout: 'closing', title: 'Bye' }],
+      } as never);
+      expect(buf.length).toBeGreaterThan(1000);
+    }
+  });
+});
+
+// ------------------------------------------------------------------
+// Credits ledger math (pure summarizeEntries)
+// ------------------------------------------------------------------
+
+describe('credits: monthly ledger summary', () => {
+  test('debits count against this month only', () => {
+    const now = new Date('2026-12-15T10:00:00Z');
+    const thisMonth = new Date('2026-12-02T08:00:00Z');
+    const lastMonth = new Date('2026-11-30T08:00:00Z');
+    const r = summarizeEntries([
+      { delta: -1, createdAt: thisMonth },
+      { delta: -1, createdAt: thisMonth },
+      { delta: -1, createdAt: lastMonth }, // expired window
+    ], now);
+    expect(r.used).toBe(2);
+    expect(r.remaining).toBe(28);
+    expect(r.resetsAt.toISOString()).toBe(new Date(2027, 0, 1).toISOString());
+  });
+
+  test('refunds cancel reserves and remaining clamps at zero', () => {
+    const now = new Date('2026-12-15T10:00:00Z');
+    const entries = Array.from({ length: 35 }, () => ({ delta: -1, createdAt: now }));
+    const overspent = summarizeEntries(entries, now);
+    expect(overspent.remaining).toBe(0);
+    const refunded = summarizeEntries([...entries, { delta: 1, createdAt: now }], now);
+    expect(refunded.used).toBe(34);
+    expect(refunded.remaining).toBe(0);
+    const balanced = summarizeEntries(
+      [{ delta: -1, createdAt: now }, { delta: 1, createdAt: now }],
+      now,
+    );
+    expect(balanced.used).toBe(0);
+    expect(balanced.remaining).toBe(30);
   });
 });

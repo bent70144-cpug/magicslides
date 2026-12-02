@@ -1,7 +1,7 @@
 'use client';
 
-import { useState } from 'react';
-import { Sparkles, Loader2, Wand2, ChevronDown } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Sparkles, Loader2, Wand2, ChevronDown, Zap } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { Input } from '@/components/ui/input';
@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useApp } from '@/store/app-store';
+import { api } from '@/lib/client';
 import { DocType, LENGTH_RANGES, TYPE_META } from '@/lib/types';
 import { TypeIcon } from '@/components/shared/brand';
 import { cn } from '@/lib/utils';
@@ -49,6 +50,8 @@ const LENGTH_LABEL: Record<DocType, string[]> = {
   pdf: ['4', '6', '8', '12'],
 };
 
+interface CreditsInfo { plan: string; limit: number; used: number; remaining: number; resetsAt: string }
+
 export function Composer() {
   const [type, setType] = useState<DocType>('slides');
   const [prompt, setPrompt] = useState('');
@@ -59,6 +62,14 @@ export function Composer() {
   const [extra, setExtra] = useState('');
   const [advanced, setAdvanced] = useState(false);
   const [error, setError] = useState('');
+  const [credits, setCredits] = useState<CreditsInfo | null>(null);
+
+  // monthly presentation credits (Free plan ledger)
+  useEffect(() => {
+    api<CreditsInfo>('/api/credits')
+      .then(setCredits)
+      .catch(() => setCredits(null));
+  }, []);
 
   const startGeneration = useApp(s => s.startGeneration);
   const lengths = LENGTH_RANGES[type];
@@ -199,17 +210,33 @@ export function Composer() {
         )}
 
         <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <p className="text-xs text-muted-foreground">
-            <kbd className="rounded border bg-muted px-1 py-0.5 font-mono text-[10px]">⌘</kbd>
-            <span className="mx-0.5">+</span>
-            <kbd className="rounded border bg-muted px-1 py-0.5 font-mono text-[10px]">Enter</kbd>
-            <span className="ml-1.5">to generate</span>
+          <p className="flex items-center gap-3 text-xs text-muted-foreground">
+            <span>
+              <kbd className="rounded border bg-muted px-1 py-0.5 font-mono text-[10px]">⌘</kbd>
+              <span className="mx-0.5">+</span>
+              <kbd className="rounded border bg-muted px-1 py-0.5 font-mono text-[10px]">Enter</kbd>
+              <span className="ml-1.5">to generate</span>
+            </span>
+            {credits && (
+              <span
+                className="inline-flex items-center gap-1 rounded-full border bg-background px-2.5 py-1 font-medium"
+                title={`Resets ${new Date(credits.resetsAt).toLocaleDateString('en-US', { month: 'long', day: 'numeric' })}`}
+              >
+                <Zap className="size-3" aria-hidden />
+                {credits.remaining} of {credits.limit} left this month
+              </span>
+            )}
           </p>
-          <Button size="lg" className="w-full sm:w-auto" onClick={submit}>
+          <Button size="lg" className="w-full sm:w-auto" onClick={submit} disabled={credits !== null && credits.remaining <= 0}>
             <Sparkles className="size-4" />
             Generate {TYPE_META[type].label}
           </Button>
         </div>
+        {credits !== null && credits.remaining <= 0 && (
+          <p className="mt-2 text-sm text-destructive">
+            This month's {credits.limit} free presentations are used up — generation resumes {new Date(credits.resetsAt).toLocaleDateString('en-US', { month: 'long', day: 'numeric' })}.
+          </p>
+        )}
       </div>
 
       <div className="mt-5 flex flex-wrap items-center gap-2" aria-label="Example prompts">

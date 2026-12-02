@@ -1,0 +1,724 @@
+     1→'use client';
+     2→
+     3→import { useState } from 'react';
+     4→import { ArrowDown, ArrowUp, BarChart3, Copy, Columns2, Flag, Heading1, Image as ImageIcon, ImagePlus,
+     5→  List, Loader2, MonitorPlay, PanelTop, Plus, Quote as QuoteIcon, StickyNote, Trash2, TrendingUp,
+     6→  Type, Wand2, Workflow,
+     7→} from 'lucide-react';
+     8→import type { LucideIcon } from 'lucide-react';
+     9→import { Button } from '@/components/ui/button';
+    10→import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+    11→import { Input } from '@/components/ui/input';
+    12→import { Label } from '@/components/ui/label';
+    13→import {
+    14→  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+    15→} from '@/components/ui/dropdown-menu';
+    16→import {
+    17→  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+    18→} from '@/components/ui/select';
+    19→import { toast } from 'sonner';
+    20→import { useApp } from '@/store/app-store';
+    21→import {
+    22→  CHART_KINDS, ChartKind, ChartPoint, ChartSpec, DIAGRAM_KINDS, DiagramKind, LAYOUT_META,
+    23→  SLIDE_THEMES, SLIDE_LAYOUTS, SlidesContent, Slide, SlideLayout, StatItem, StoredDoc,
+    24→  sectionNumberFor, slideLayout, themeById,
+    25→} from '@/lib/types';
+    26→import { SlideFrame } from './slide-frame';
+    27→import { PresentMode } from './present-mode';
+    28→import { AutoTextarea } from './auto-textarea';
+    29→import { api } from '@/lib/client';
+    30→import { cn } from '@/lib/utils';
+    31→
+    32→const LAYOUT_ICONS: Record<SlideLayout, LucideIcon> = {
+    33→  title: Heading1,
+    34→  section: PanelTop,
+    35→  bullets: List,
+    36→  'two-column': Columns2,
+    37→  stats: TrendingUp,
+    38→  chart: BarChart3,
+    39→  diagram: Workflow,
+    40→  'image-right': ImagePlus,
+    41→  'image-left': ImageIcon,
+    42→  quote: QuoteIcon,
+    43→  closing: Flag,
+    44→};
+    45→
+    46→const CHART_LABEL: Record<ChartKind, string> = {
+    47→  bar: 'Bar', line: 'Line', area: 'Area', pie: 'Pie', donut: 'Donut', radar: 'Radar',
+    48→};
+    49→
+    50→const DIAGRAM_LABEL: Record<DiagramKind, string> = {
+    51→  flow: 'Process flow', steps: 'Numbered steps', timeline: 'Timeline',
+    52→  pyramid: 'Pyramid', funnel: 'Funnel', cycle: 'Cycle',
+    53→};
+    54→
+    55→const isImageLayout = (l: SlideLayout) => l === 'image-right' || l === 'image-left';
+    56→
+    57→function scaffoldFor(l: SlideLayout): Partial<Slide> {
+    58→  switch (l) {
+    59→    case 'title': return { title: 'Deck title', subtitle: 'One-line subtitle' };
+    60→    case 'section': return { title: 'New section', subtitle: '' };
+    61→    case 'bullets': return { title: 'New slide', bullets: ['', '', ''] };
+    62→    case 'two-column': return { title: 'Compare', bullets: ['First point'], bullets2: ['First point'] };
+    63→    case 'stats': return {
+    64→      title: 'By the numbers',
+    65→      stats: [
+    66→        { value: '42%', label: 'A key metric' },
+    67→        { value: '2.4M', label: 'Another metric' },
+    68→        { value: '10x', label: 'A third metric' },
+    69→      ] satisfies StatItem[],
+    70→    };
+    71→    case 'chart': return {
+    72→      title: 'The data story',
+    73→      chart: {
+    74→        kind: 'bar',
+    75→        data: [
+    76→          { label: 'Q1', value: 12 }, { label: 'Q2', value: 24 },
+    77→          { label: 'Q3', value: 18 }, { label: 'Q4', value: 32 },
+    78→        ],
+    79→      } satisfies ChartSpec,
+    80→    };
+    81→    case 'diagram': return {
+    82→      title: 'How it works',
+    83→      diagram: { kind: 'flow', nodes: ['Discover', 'Design', 'Build', 'Launch'] },
+    84→    };
+    85→    case 'image-right': return { title: 'A visual moment', bullets: ['Point one', 'Point two'], image: { prompt: '' } };
+    86→    case 'image-left': return { title: 'A visual moment', bullets: ['Point one', 'Point two'], image: { prompt: '' } };
+    87→    case 'quote': return { title: 'Perspective', quote: { text: 'A memorable one-sentence insight.', author: '' } };
+    88→    case 'closing': return { title: 'Thank you', subtitle: 'Questions welcome' };
+    89→  }
+    90→}
+    91→
+    92→export function SlidesEditor({ doc }: { doc: StoredDoc }) {
+    93→  const updateContent = useApp(s => s.updateContent);
+    94→  const content = doc.content as SlidesContent;
+    95→  const [active, setActive] = useState(0);
+    96→  const [presenting, setPresenting] = useState(false);
+    97→  const [imgBusy, setImgBusy] = useState(false);
+    98→  const [bulkBusy, setBulkBusy] = useState(false);
+    99→  const theme = themeById(content.theme);
+   100→  const slides = content.slides;
+   101→  const current = slides[Math.min(active, slides.length - 1)];
+   102→  const layout = current ? slideLayout(current) : 'bullets';
+   103→
+   104→  const setSlides = (slides: Slide[]) => updateContent({ ...content, slides });
+   105→  const setTheme = (theme: string) => updateContent({ ...content, theme });
+   106→  const patchSlide = (i: number, patch: Partial<Slide>) =>
+   107→    setSlides(slides.map((s, idx) => (idx === i ? { ...s, ...patch } : s)));
+   108→
+   109→  const changeLayout = (l: SlideLayout) => {
+   110→    if (!current) return;
+   111→    patchSlide(active, { ...scaffoldFor(l), title: current.title, notes: current.notes, layout: l });
+   112→  };
+   113→
+   114→  const addSlide = (l: SlideLayout) => {
+   115→    const next = [...slides];
+   116→    next.splice(active + 1, 0, { ...scaffoldFor(l), layout: l } as Slide);
+   117→    setSlides(next);
+   118→    setActive(active + 1);
+   119→  };
+   120→
+   121→  const removeSlide = (i: number) => {
+   122→    if (slides.length <= 1) return;
+   123→    setSlides(slides.filter((_, idx) => idx !== i));
+   124→    setActive(Math.max(0, Math.min(active, slides.length - 2)));
+   125→  };
+   126→
+   127→  const moveSlide = (i: number, dir: -1 | 1) => {
+   128→    const j = i + dir;
+   129→    if (j < 0 || j >= slides.length) return;
+   130→    const next = [...slides];
+   131→    [next[i], next[j]] = [next[j], next[i]];
+   132→    setSlides(next);
+   133→    setActive(j);
+   134→  };
+   135→
+   136→  const duplicateSlide = (i: number) => {
+   137→    const next = [...slides];
+   138→    const copy: Slide = { ...slides[i], layout: slides[i].layout ?? 'bullets' };
+   139→    // fresh copies keep image prompts but reuse the same generated data-url
+   140→    next.splice(i + 1, 0, copy);
+   141→    setSlides(next);
+   142→    setActive(i + 1);
+   143→  };
+   144→
+   145→  const generateImage = async (i: number) => {
+   146→    const s = slides[i];
+   147→    const prompt = (s.image?.prompt || '').trim();
+   148→    if (prompt.length < 3) {
+   149→      toast.error('Describe the image you want first (at least 3 characters).');
+   150→      return;
+   151→    }
+   152→    setImgBusy(true);
+   153→    try {
+   154→      const res = await api<{ dataUrl: string }>('/api/generate/image', {
+   155→        method: 'POST',
+   156→        body: JSON.stringify({ prompt }),
+   157→      });
+   158→      setSlides(slides.map((sl, idx) => (idx === i ? { ...sl, image: { prompt, dataUrl: res.dataUrl } } : sl)));
+   159→      toast.success('Image generated');
+   160→    } catch (err) {
+   161→      toast.error(err instanceof Error ? err.message : 'Image generation failed');
+   162→    } finally {
+   163→      setImgBusy(false);
+   164→    }
+   165→  };
+   166→
+   167→  const missingImages = slides.filter(s => isImageLayout(slideLayout(s)) && !s.image?.dataUrl).length;
+   168→
+   169→  const generateAllImages = async () => {
+   170→    const targets = slides
+   171→      .map((s, i) => ({ i, prompt: (s.image?.prompt || '').trim() }))
+   172→      .filter(({ i, prompt }) => isImageLayout(slideLayout(slides[i])) && !slides[i].image?.dataUrl && prompt.length >= 3);
+   173→    if (targets.length === 0) {
+   174→      toast.info('Every image slide already has a picture (or needs a prompt first).');
+   175→      return;
+   176→    }
+   177→    setBulkBusy(true);
+   178→    let working = [...slides];
+   179→    let ok = 0;
+   180→    for (const { i, prompt } of targets) {
+   181→      try {
+   182→        const res = await api<{ dataUrl: string }>('/api/generate/image', {
+   183→          method: 'POST',
+   184→          body: JSON.stringify({ prompt }),
+   185→        });
+   186→        working = working.map((sl, idx) => (idx === i ? { ...sl, image: { prompt, dataUrl: res.dataUrl } } : sl));
+   187→        updateContent({ ...content, slides: working });
+   188→        ok++;
+   189→      } catch {
+   190→        // skip and continue
+   191→      }
+   192→    }
+   193→    setBulkBusy(false);
+   194→    if (ok > 0) toast.success(`Generated ${ok} of ${targets.length} images`);
+   195→    else toast.error('Image generation failed — try single slides.');
+   196→  };
+   197→
+   198→  if (!current) return null;
+   199→
+   200→  const dark = theme.mode === 'dark';
+   201→  const focusRing = dark ? 'focus-within:ring-white/25' : 'focus-within:ring-black/15';
+   202→
+   203→  return (
+   204→    <div className="flex h-full min-h-0">
+   205→      {/* Thumbnails */}
+   206→      <aside className="hidden w-56 shrink-0 flex-col border-r md:flex">
+   207→        <div className="flex items-center justify-between border-b px-3 py-2">
+   208→          <span className="text-xs font-medium text-muted-foreground">{slides.length} slides</span>
+   209→          <DropdownMenu>
+   210→            <DropdownMenuTrigger asChild>
+   211→              <Button variant="ghost" size="sm" className="h-7 gap-1 px-2 text-xs">
+   212→                <Plus className="size-3.5" /> Add
+   213→              </Button>
+   214→            </DropdownMenuTrigger>
+   215→            <DropdownMenuContent align="end" className="max-h-80 overflow-y-auto">
+   216→              {SLIDE_LAYOUTS.map(l => (
+   217→                <DropdownMenuItem key={l} onSelect={() => addSlide(l)}>
+   218→                  {(() => { const Icon = LAYOUT_ICONS[l]; return <Icon className="size-3.5" />; })()}
+   219→                  <span className="text-xs">{LAYOUT_META[l].label} slide</span>
+   220→                </DropdownMenuItem>
+   221→              ))}
+   222→            </DropdownMenuContent>
+   223→          </DropdownMenu>
+   224→        </div>
+   225→        <div className="scrollbar-slim flex-1 space-y-2 overflow-y-auto p-2">
+   226→          {slides.map((s, i) => (
+   227→            <div key={i} className="group">
+   228→              <button
+   229→                type="button"
+   230→                onClick={() => setActive(i)}
+   231→                className={cn(
+   232→                  'relative block aspect-video w-full overflow-hidden rounded-md text-left transition-shadow',
+   233→                  i === active ? 'ring-2 ring-primary ring-offset-2 ring-offset-background' : 'hover:ring-1 hover:ring-primary/40'
+   234→                )}
+   235→                aria-label={`Slide ${i + 1}: ${s.title}`}
+   236→                aria-current={i === active}
+   237→              >
+   238→                <SlideFrame slide={s} theme={theme} rounded="rounded-none" />
+   239→                <span className="absolute bottom-1 left-1 rounded bg-black/55 px-1 font-mono text-[10px] text-white">
+   240→                  {i + 1}
+   241→                </span>
+   242→                {isImageLayout(slideLayout(s)) && (
+   243→                  <span
+   244→                    className={cn('absolute right-1 top-1 size-3.5 rounded-full border border-white/40',
+   245→                      s.image?.dataUrl ? 'bg-emerald-400' : 'bg-amber-400/90')}
+   246→                    title={s.image?.dataUrl ? 'Image generated' : 'Image pending'}
+   247→                  />
+   248→                )}
+   249→              </button>
+   250→              <div className="flex items-center justify-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+   251→                <Button variant="ghost" size="icon" className="size-6" onClick={() => moveSlide(i, -1)} disabled={i === 0} aria-label="Move slide up">
+   252→                  <ArrowUp className="size-3" />
+   253→                </Button>
+   254→                <Button variant="ghost" size="icon" className="size-6" onClick={() => moveSlide(i, 1)} disabled={i === slides.length - 1} aria-label="Move slide down">
+   255→                  <ArrowDown className="size-3" />
+   256→                </Button>
+   257→                <Button variant="ghost" size="icon" className="size-6" onClick={() => duplicateSlide(i)} aria-label="Duplicate slide">
+   258→                  <Copy className="size-3" />
+   259→                </Button>
+   260→                <Button variant="ghost" size="icon" className="size-6 text-destructive" onClick={() => removeSlide(i)} disabled={slides.length <= 1} aria-label="Delete slide">
+   261→                  <Trash2 className="size-3" />
+   262→                </Button>
+   263→              </div>
+   264→            </div>
+   265→          ))}
+   266→        </div>
+   267→      </aside>
+   268→
+   269→      {/* Canvas + slide setup */}
+   270→      <div className="scrollbar-slim min-w-0 flex-1 overflow-y-auto">
+   271→        <div className="mx-auto flex max-w-3xl flex-col gap-5 p-4 sm:p-8">
+   272→          {/* Theme picker + bulk images */}
+   273→          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Slide theme">
+   274→            <span className="text-xs font-medium text-muted-foreground">Theme</span>
+   275→            {SLIDE_THEMES.map(t => (
+   276→              <button
+   277→                key={t.id}
+   278→                type="button"
+   279→                onClick={() => setTheme(t.id)}
+   280→                aria-pressed={content.theme === t.id}
+   281→                aria-label={`${t.name} theme`}
+   282→                className={cn(
+   283→                  'flex items-center gap-1.5 rounded-full border py-1 pl-1 pr-2.5 text-xs transition-all',
+   284→                  content.theme === t.id ? 'border-primary ring-1 ring-primary' : 'hover:border-foreground/30'
+   285→                )}
+   286→              >
+   287→                <span className="size-4 rounded-full border" style={{ background: `#${t.bg}` }} />
+   288→                <span className="size-2 rounded-full" style={{ background: `#${t.accent}` }} />
+   289→                <span className="font-medium">{t.name}</span>
+   290→              </button>
+   291→            ))}
+   292→            {missingImages > 0 && (
+   293→              <Button variant="outline" size="sm" className="ml-auto h-7 gap-1.5 px-2.5 text-xs" onClick={() => void generateAllImages()} disabled={bulkBusy || imgBusy}>
+   294→                {bulkBusy ? <Loader2 className="size-3.5 animate-spin" /> : <Wand2 className="size-3.5" />}
+   295→                Generate {missingImages} image{missingImages > 1 ? 's' : ''}
+   296→              </Button>
+   297→            )}
+   298→          </div>
+   299→
+   300→          {/* Slide canvas — live preview */}
+   301→          <div className={cn('relative aspect-video w-full overflow-hidden rounded-xl shadow-lg', focusRing)}>
+   302→            <SlideFrame slide={current} theme={theme} sectionNo={sectionNumberFor(slides, active)} rounded="rounded-none" />
+   303→          </div>
+   304→
+   305→          {/* Mobile slide nav */}
+   306→          <div className="flex items-center justify-between md:hidden">
+   307→            <span className="text-sm text-muted-foreground">Slide {active + 1} / {slides.length}</span>
+   308→            <div className="flex gap-2">
+   309→              <Button variant="outline" size="sm" onClick={() => moveSlide(active, -1)} disabled={active === 0}>
+   310→                <ArrowUp className="size-4" />
+   311→              </Button>
+   312→              <Button variant="outline" size="sm" onClick={() => moveSlide(active, 1)} disabled={active === slides.length - 1}>
+   313→                <ArrowDown className="size-4" />
+   314→              </Button>
+   315→              <Button variant="outline" size="sm" onClick={() => addSlide('bullets')}>
+   316→                <Plus className="size-4" /> Slide
+   317→              </Button>
+   318→              <Button variant="outline" size="sm" onClick={() => duplicateSlide(active)}>
+   319→                <Copy className="size-4" />
+   320→              </Button>
+   321→              <Button variant="outline" size="sm" className="text-destructive" onClick={() => removeSlide(active)} disabled={slides.length <= 1}>
+   322→                <Trash2 className="size-4" />
+   323→              </Button>
+   324→            </div>
+   325→          </div>
+   326→
+   327→          {/* Slide setup panel */}
+   328→          <Card>
+   329→            <CardHeader className="flex-row items-center justify-between space-y-0 border-b py-3">
+   330→              <CardTitle className="flex items-center gap-2 text-sm font-semibold">
+   331→                <Type className="size-4 text-primary" />
+   332→                Slide setup
+   333→              </CardTitle>
+   334→              <span className="text-xs text-muted-foreground">
+   335→                Slide {active + 1} · {LAYOUT_META[layout].label}
+   336→              </span>
+   337→            </CardHeader>
+   338→            <CardContent className="space-y-5 pt-5">
+   339→              {/* Layout picker */}
+   340→              <div>
+   341→                <Label className="mb-2 text-xs text-muted-foreground">Layout</Label>
+   342→                <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4" role="radiogroup" aria-label="Slide layout">
+   343→                  {SLIDE_LAYOUTS.map(l => {
+   344→                    const Icon = LAYOUT_ICONS[l];
+   345→                    return (
+   346→                      <button
+   347→                        key={l}
+   348→                        type="button"
+   349→                        role="radio"
+   350→                        aria-checked={layout === l}
+   351→                        onClick={() => changeLayout(l)}
+   352→                        className={cn(
+   353→                          'flex items-center gap-1.5 rounded-lg border px-2 py-2 text-left text-xs transition-all',
+   354→                          layout === l
+   355→                            ? 'border-primary bg-primary/10 font-medium text-primary'
+   356→                            : 'text-muted-foreground hover:border-foreground/25 hover:text-foreground'
+   357→                        )}
+   358→                      >
+   359→                        <Icon className={cn('size-3.5 shrink-0', layout === l && 'text-primary')} />
+   360→                        <span className="truncate">{LAYOUT_META[l].label}</span>
+   361→                      </button>
+   362→                    );
+   363→                  })}
+   364→                </div>
+   365→                <p className="mt-1.5 text-xs text-muted-foreground">{LAYOUT_META[layout].hint}</p>
+   366→              </div>
+   367→
+   368→              {/* Title / subtitle */}
+   369→              <div className="grid gap-3">
+   370→                <div>
+   371→                  <Label htmlFor="slide-title" className="mb-1.5 text-xs text-muted-foreground">Title</Label>
+   372→                  <Input
+   373→                    id="slide-title"
+   374→                    value={current.title}
+   375→                    onChange={e => patchSlide(active, { title: e.target.value })}
+   376→                    placeholder="Slide title"
+   377→                    className="h-9 text-sm font-medium"
+   378→                  />
+   379→                </div>
+   380→                {(layout === 'title' || layout === 'section' || layout === 'closing') && (
+   381→                  <div>
+   382→                    <Label htmlFor="slide-subtitle" className="mb-1.5 text-xs text-muted-foreground">Subtitle</Label>
+   383→                    <Input
+   384→                      id="slide-subtitle"
+   385→                      value={current.subtitle ?? ''}
+   386→                      onChange={e => patchSlide(active, { subtitle: e.target.value })}
+   387→                      placeholder="Subtitle (optional)"
+   388→                      className="h-9 text-sm"
+   389→                    />
+   390→                  </div>
+   391→                )}
+   392→              </div>
+   393→
+   394→              {/* Layout-specific fields */}
+   395→              <SlideFields slide={current} index={active} patch={patchSlide} onGenerateImage={generateImage} imgBusy={imgBusy} />
+   396→            </CardContent>
+   397→          </Card>
+   398→
+   399→          {/* Notes */}
+   400→          <div className="rounded-lg border bg-card">
+   401→            <div className="flex items-center gap-1.5 border-b px-3 py-2 text-xs font-medium text-muted-foreground">
+   402→              <StickyNote className="size-3.5" /> Speaker notes
+   403→            </div>
+   404→            <AutoTextarea
+   405→              value={current.notes ?? ''}
+   406→              onChange={e => patchSlide(active, { notes: e.target.value })}
+   407→              placeholder="Notes for this slide (included in the PPTX export)…"
+   408→              className="min-h-[72px] resize-none border-0 bg-transparent text-sm shadow-none focus-visible:ring-0"
+   409→              aria-label="Speaker notes"
+   410→            />
+   411→          </div>
+   412→
+   413→          <div className="flex justify-center pb-4">
+   414→            <Button variant="secondary" onClick={() => setPresenting(true)}>
+   415→              <MonitorPlay className="size-4" /> Present
+   416→            </Button>
+   417→          </div>
+   418→        </div>
+   419→      </div>
+   420→
+   421→      {presenting && <PresentMode content={content} start={active} onClose={() => setPresenting(false)} />}
+   422→    </div>
+   423→  );
+   424→}
+   425→
+   426→// ------------------------------------------------------------------
+   427→// Per-layout field editors
+   428→// ------------------------------------------------------------------
+   429→
+   430→function SlideFields({ slide, index, patch, onGenerateImage, imgBusy }: {
+   431→  slide: Slide;
+   432→  index: number;
+   433→  patch: (i: number, p: Partial<Slide>) => void;
+   434→  onGenerateImage: (i: number) => void;
+   435→  imgBusy: boolean;
+   436→}) {
+   437→  const layout = slideLayout(slide);
+   438→
+   439→  if (layout === 'bullets') {
+   440→    return (
+   441→      <BulletsField slide={slide} index={index} patch={patch} />
+   442→    );
+   443→  }
+   444→
+   445→  if (layout === 'image-right' || layout === 'image-left') {
+   446→    return (
+   447→      <div className="space-y-4">
+   448→        <BulletsField slide={slide} index={index} patch={patch} />
+   449→        <ImageFields slide={slide} index={index} patch={patch} onGenerateImage={onGenerateImage} imgBusy={imgBusy} />
+   450→      </div>
+   451→    );
+   452→  }
+   453→
+   454→  if (layout === 'two-column') {
+   455→    return (
+   456→      <div className="grid gap-3 sm:grid-cols-2">
+   457→        {([['bullets', 'Left column'], ['bullets2', 'Right column']] as const).map(([field, label]) => (
+   458→          <div key={field}>
+   459→            <Label className="mb-1.5 block text-xs text-muted-foreground">{label} — one per line</Label>
+   460→            <AutoTextarea
+   461→              value={(slide[field] ?? []).join('\n')}
+   462→              onChange={e => patch(index, { [field]: e.target.value.split('\n') } as Partial<Slide>)}
+   463→              placeholder="One bullet per line"
+   464→              className="min-h-[110px] resize-none border-0 bg-secondary/40 p-3 text-sm shadow-none focus-visible:ring-1"
+   465→              aria-label={`${label} bullets`}
+   466→            />
+   467→          </div>
+   468→        ))}
+   469→      </div>
+   470→    );
+   471→  }
+   472→
+   473→  if (layout === 'stats') return <StatsFields slide={slide} index={index} patch={patch} />;
+   474→  if (layout === 'chart') return <ChartFields slide={slide} index={index} patch={patch} />;
+   475→  if (layout === 'diagram') return <DiagramFields slide={slide} index={index} patch={patch} />;
+   476→  if (layout === 'quote') return <QuoteFields slide={slide} index={index} patch={patch} />;
+   477→
+   478→  return (
+   479→    <p className="rounded-lg bg-secondary/40 px-3 py-2.5 text-xs text-muted-foreground">
+   480→      This layout needs no extra fields — the title{(layout === 'title' || layout === 'closing') ? ' and subtitle ' : ' '}carries the slide.
+   481→    </p>
+   482→  );
+   483→}
+   484→
+   485→function BulletsField({ slide, index, patch }: { slide: Slide; index: number; patch: (i: number, p: Partial<Slide>) => void }) {
+   486→  return (
+   487→    <div>
+   488→      <Label className="mb-1.5 block text-xs text-muted-foreground">Bullets — one per line</Label>
+   489→      <AutoTextarea
+   490→        value={(slide.bullets ?? []).join('\n')}
+   491→        onChange={e => patch(index, { bullets: e.target.value.split('\n') })}
+   492→        placeholder={'One bullet per line'}
+   493→        className="min-h-[110px] resize-none border-0 bg-secondary/40 p-3 text-sm shadow-none focus-visible:ring-1"
+   494→        aria-label="Slide bullets, one per line"
+   495→      />
+   496→    </div>
+   497→  );
+   498→}
+   499→
+   500→function StatsFields({ slide, index, patch }: { slide: Slide; index: number; patch: (i: number, p: Partial<Slide>) => void }) {
+   501→  const stats = slide.stats ?? [];
+   502→  const setStats = (next: StatItem[]) => patch(index, { stats: next });
+   503→  const update = (i: number, p: Partial<StatItem>) => setStats(stats.map((s, idx) => (idx === i ? { ...s, ...p } : s)));
+   504→
+   505→  return (
+   506→    <div className="space-y-2">
+   507→      <div className="flex items-center justify-between">
+   508→        <Label className="text-xs text-muted-foreground">Highlight numbers</Label>
+   509→        <Button variant="outline" size="sm" className="h-7 gap-1 px-2 text-xs" onClick={() => setStats([...stats, { value: '', label: '' }])} disabled={stats.length >= 6}>
+   510→          <Plus className="size-3" /> Add stat
+   511→        </Button>
+   512→      </div>
+   513→      {stats.map((s, i) => (
+   514→        <div key={i} className="flex items-center gap-2">
+   515→          <Input
+   516→            value={s.value}
+   517→            onChange={e => update(i, { value: e.target.value })}
+   518→            placeholder="42%"
+   519→            className="h-8 w-24 font-mono text-sm"
+   520→            aria-label={`Stat ${i + 1} value`}
+   521→          />
+   522→          <Input
+   523→            value={s.label}
+   524→            onChange={e => update(i, { label: e.target.value })}
+   525→            placeholder="What it measures"
+   526→            className="h-8 flex-1 text-sm"
+   527→            aria-label={`Stat ${i + 1} label`}
+   528→          />
+   529→          <Input
+   530→            value={s.sub ?? ''}
+   531→            onChange={e => update(i, { sub: e.target.value })}
+   532→            placeholder="Context (optional)"
+   533→            className="h-8 hidden flex-1 text-sm md:flex"
+   534→            aria-label={`Stat ${i + 1} context`}
+   535→          />
+   536→          <Button variant="ghost" size="icon" className="size-7 text-destructive" onClick={() => setStats(stats.filter((_, idx) => idx !== i))} aria-label={`Remove stat ${i + 1}`}>
+   537→            <Trash2 className="size-3.5" />
+   538→          </Button>
+   539→        </div>
+   540→      ))}
+   541→    </div>
+   542→  );
+   543→}
+   544→
+   545→function ChartFields({ slide, index, patch }: { slide: Slide; index: number; patch: (i: number, p: Partial<Slide>) => void }) {
+   546→  const chart = slide.chart;
+   547→  if (!chart) return null;
+   548→  const setChart = (p: Partial<ChartSpec>) => patch(index, { chart: { ...chart, ...p } });
+   549→  const setPoint = (i: number, p: Partial<ChartPoint>) =>
+   550→    setChart({ data: chart.data.map((d, idx) => (idx === i ? { ...d, ...p } : d)) });
+   551→
+   552→  return (
+   553→    <div className="space-y-3">
+   554→      <div className="grid gap-3 sm:grid-cols-3">
+   555→        <div>
+   556→          <Label className="mb-1.5 block text-xs text-muted-foreground">Chart type</Label>
+   557→          <Select value={chart.kind} onValueChange={v => setChart({ kind: v as ChartKind })}>
+   558→            <SelectTrigger className="h-9 text-sm" aria-label="Chart type"><SelectValue /></SelectTrigger>
+   559→            <SelectContent>
+   560→              {CHART_KINDS.map(k => <SelectItem key={k} value={k}>{CHART_LABEL[k]}</SelectItem>)}
+   561→            </SelectContent>
+   562→          </Select>
+   563→        </div>
+   564→        <div>
+   565→          <Label className="mb-1.5 block text-xs text-muted-foreground">Unit (optional)</Label>
+   566→          <Input
+   567→            value={chart.unit ?? ''}
+   568→            onChange={e => setChart({ unit: e.target.value })}
+   569→            placeholder="$, %, kg…"
+   570→            className="h-9 text-sm"
+   571→            aria-label="Chart unit"
+   572→          />
+   573→        </div>
+   574→        <div>
+   575→          <Label className="mb-1.5 block text-xs text-muted-foreground">Caption (optional)</Label>
+   576→          <Input
+   577→            value={chart.caption ?? ''}
+   578→            onChange={e => setChart({ caption: e.target.value })}
+   579→            placeholder="e.g. Revenue by quarter"
+   580→            className="h-9 text-sm"
+   581→            aria-label="Chart caption"
+   582→          />
+   583→        </div>
+   584→      </div>
+   585→
+   586→      <div className="flex items-center justify-between">
+   587→        <Label className="text-xs text-muted-foreground">Data points</Label>
+   588→        <Button variant="outline" size="sm" className="h-7 gap-1 px-2 text-xs" onClick={() => setChart({ data: [...chart.data, { label: '', value: 0 }] })} disabled={chart.data.length >= 12}>
+   589→          <Plus className="size-3" /> Add point
+   590→        </Button>
+   591→      </div>
+   592→
+   593→      {chart.data.map((d, i) => (
+   594→        <div key={i} className="flex items-center gap-2">
+   595→          <Input
+   596→            value={d.label}
+   597→            onChange={e => setPoint(i, { label: e.target.value })}
+   598→            placeholder="Label"
+   599→            className="h-8 flex-1 text-sm"
+   600→            aria-label={`Data point ${i + 1} label`}
+   601→          />
+   602→          <Input
+   603→            type="number"
+   604→            value={d.value}
+   605→            onChange={e => setPoint(i, { value: e.target.value === '' ? 0 : Number(e.target.value) })}
+   606→            className="h-8 w-28 text-sm"
+   607→            aria-label={`Data point ${i + 1} value`}
+   608→          />
+   609→          <Button variant="ghost" size="icon" className="size-7 text-destructive" onClick={() => setChart({ data: chart.data.filter((_, idx) => idx !== i) })} disabled={chart.data.length <= 2} aria-label={`Remove point ${i + 1}`}>
+   610→            <Trash2 className="size-3.5" />
+   611→          </Button>
+   612→        </div>
+   613→      ))}
+   614→    </div>
+   615→  );
+   616→}
+   617→
+   618→function DiagramFields({ slide, index, patch }: { slide: Slide; index: number; patch: (i: number, p: Partial<Slide>) => void }) {
+   619→  const diagram = slide.diagram;
+   620→  if (!diagram) return null;
+   621→  const setDiagram = (p: Partial<typeof diagram>) => patch(index, { diagram: { ...diagram, ...p } });
+   622→
+   623→  return (
+   624→    <div className="space-y-3">
+   625→      <div className="grid gap-3 sm:grid-cols-2">
+   626→        <div>
+   627→          <Label className="mb-1.5 block text-xs text-muted-foreground">Diagram type</Label>
+   628→          <Select value={diagram.kind} onValueChange={v => setDiagram({ kind: v as DiagramKind })}>
+   629→            <SelectTrigger className="h-9 text-sm" aria-label="Diagram type"><SelectValue /></SelectTrigger>
+   630→            <SelectContent>
+   631→              {DIAGRAM_KINDS.map(k => <SelectItem key={k} value={k}>{DIAGRAM_LABEL[k]}</SelectItem>)}
+   632→            </SelectContent>
+   633→          </Select>
+   634→        </div>
+   635→        <div className="flex items-end">
+   636→          <p className="text-xs text-muted-foreground">Best with 3–6 nodes.</p>
+   637→        </div>
+   638→      </div>
+   639→      <div>
+   640→        <Label className="mb-1.5 block text-xs text-muted-foreground">Nodes — one per line</Label>
+   641→        <AutoTextarea
+   642→          value={diagram.nodes.join('\n')}
+   643→          onChange={e => setDiagram({ nodes: e.target.value.split('\n').slice(0, 8) })}
+   644→          placeholder={'First stage\nSecond stage\nThird stage'}
+   645→          className="min-h-[96px] resize-none border-0 bg-secondary/40 p-3 text-sm shadow-none focus-visible:ring-1"
+   646→          aria-label="Diagram nodes, one per line"
+   647→        />
+   648→      </div>
+   649→    </div>
+   650→  );
+   651→}
+   652→
+   653→function ImageFields({ slide, index, patch, onGenerateImage, imgBusy }: {
+   654→  slide: Slide;
+   655→  index: number;
+   656→  patch: (i: number, p: Partial<Slide>) => void;
+   657→  onGenerateImage: (i: number) => void;
+   658→  imgBusy: boolean;
+   659→}) {
+   660→  const image = slide.image ?? { prompt: '' };
+   661→  const setImage = (p: Partial<typeof image>) => patch(index, { image: { ...image, ...p } });
+   662→
+   663→  return (
+   664→    <div className="space-y-3">
+   665→      <div>
+   666→        <Label htmlFor="img-prompt" className="mb-1.5 block text-xs text-muted-foreground">Image description (used as the AI prompt)</Label>
+   667→        <div className="flex gap-2">
+   668→          <Input
+   669→            id="img-prompt"
+   670→            value={image.prompt}
+   671→            onChange={e => setImage({ prompt: e.target.value })}
+   672→            placeholder="e.g. A modern team collaborating in a sunlit office"
+   673→            className="h-9 flex-1 text-sm"
+   674→          />
+   675→          <Button size="sm" className="h-9 shrink-0 gap-1.5" onClick={() => onGenerateImage(index)} disabled={imgBusy}>
+   676→            {imgBusy ? <Loader2 className="size-3.5 animate-spin" /> : <ImagePlus className="size-3.5" />}
+   677→            {image.dataUrl ? 'Regenerate' : 'Generate'}
+   678→          </Button>
+   679→        </div>
+   680→      </div>
+   681→      {image.dataUrl && (
+   682→        <div className="flex items-center gap-3 rounded-lg border bg-secondary/40 p-2.5">
+   683→          <img src={image.dataUrl} alt={image.prompt} className="h-16 w-24 rounded-md object-cover" />
+   684→          <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{image.prompt}</p>
+   685→          <Button variant="ghost" size="sm" className="h-7 text-destructive" onClick={() => patch(index, { image: { prompt: image.prompt } })}>
+   686→            <Trash2 className="size-3.5" />
+   687→          </Button>
+   688→        </div>
+   689→      )}
+   690→    </div>
+   691→  );
+   692→}
+   693→
+   694→function QuoteFields({ slide, index, patch }: { slide: Slide; index: number; patch: (i: number, p: Partial<Slide>) => void }) {
+   695→  const quote = slide.quote ?? { text: '', author: '' };
+   696→  const setQuote = (p: Partial<typeof quote>) => patch(index, { quote: { ...quote, ...p } });
+   697→
+   698→  return (
+   699→    <div className="space-y-3">
+   700→      <div>
+   701→        <Label htmlFor="quote-text" className="mb-1.5 block text-xs text-muted-foreground">Quote</Label>
+   702→        <AutoTextarea
+   703→          id="quote-text"
+   704→          value={quote.text}
+   705→          onChange={e => setQuote({ text: e.target.value })}
+   706→          placeholder="A memorable one-sentence insight…"
+   707→          className="min-h-[72px] resize-none border-0 bg-secondary/40 p-3 text-sm shadow-none focus-visible:ring-1"
+   708→          aria-label="Quote text"
+   709→        />
+   710→      </div>
+   711→      <div>
+   712→        <Label htmlFor="quote-author" className="mb-1.5 block text-xs text-muted-foreground">Attribution (optional)</Label>
+   713→        <Input
+   714→          id="quote-author"
+   715→          value={quote.author ?? ''}
+   716→          onChange={e => setQuote({ author: e.target.value })}
+   717→          placeholder="e.g. The product team"
+   718→          className="h-9 text-sm"
+   719→        />
+   720→      </div>
+   721→    </div>
+   722→  );
+   723→}
+   724→

@@ -22,3 +22,15 @@ model Document {
 
   @@index([type, updatedAt])
 }
+
+// Presentation-credit ledger: signed rows only, never a counter column
+// (mirrors the credit-ledger design in the tech stack doc — refunds are
+// positive rows, so history answers billing disputes on its own).
+model CreditEntry {
+  id        String   @id @default(uuid())
+  delta     Int // -1 reserve / +1 refund or top-up
+  reason    String // e.g. "generated slides deck", "refund: quota exhausted"
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+}

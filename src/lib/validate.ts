@@ -45,6 +45,9 @@ export function validateSlides(content: SlidesContent): ValidationReport {
   slides.forEach((s, i) => {
     const label = `Slide ${i + 1}`;
     if (!s.title || !s.title.trim()) issues.push(err(`${label}: missing title.`));
+    if (s.title && s.title.length > 60) {
+      issues.push(warn(`${label}: title is ${s.title.length} characters — keep it under 60 so it fits the headline.`));
+    }
 
     if (!isSlideLayout(s.layout) && s.layout !== undefined) {
       issues.push(warn(`${label}: unknown layout "${s.layout}" — falls back to bullets.`));
@@ -54,12 +57,22 @@ export function validateSlides(content: SlidesContent): ValidationReport {
     if ((layout === 'bullets' || layout === 'image-right' || layout === 'image-left') && !(s.bullets ?? []).some(b => b.trim())) {
       issues.push(warn(`${label}: no bullet content.`));
     }
-    if (layout === 'two-column' && !(s.bullets ?? []).length && !(s.bullets2 ?? []).length) {
+    const bulletList = s.bullets ?? [];
+    if (bulletList.length > 8) {
+      issues.push(warn(`${label}: ${bulletList.length} bullets — 8 or fewer fit on one slide.`));
+    }
+    bulletList.forEach((b, bi) => {
+      if (b.length > 90) issues.push(warn(`${label}: bullet ${bi + 1} is ${b.length} characters — trim it under 90 to avoid overflow.`));
+    });
+    if (layout === 'two-column' && !(bulletList).length && !(s.bullets2 ?? []).length) {
       issues.push(warn(`${label}: both columns are empty.`));
     }
     if (layout === 'stats' && !(s.stats ?? []).length) {
       issues.push(err(`${label}: stats layout with no numbers.`));
     }
+    (s.stats ?? []).forEach((st, si) => {
+      if (String(st.value).length > 12) issues.push(warn(`${label}: stat ${si + 1} value is too long to read as a big number.`));
+    });
     if (layout === 'chart') {
       const chart = s.chart;
       if (!chart || chart.data.length < 2) {
@@ -81,6 +94,9 @@ export function validateSlides(content: SlidesContent): ValidationReport {
     }
     if (layout === 'quote' && !s.quote?.text?.trim()) {
       issues.push(err(`${label}: quote layout with no quote text.`));
+    }
+    if (layout === 'quote' && s.quote?.text && s.quote.text.length > 200) {
+      issues.push(warn(`${label}: quote is ${s.quote.text.length} characters — 200 or fewer fit comfortably.`));
     }
     if ((layout === 'image-right' || layout === 'image-left') && !s.image?.prompt?.trim()) {
       issues.push(warn(`${label}: no image prompt — image will render as a placeholder.`));
